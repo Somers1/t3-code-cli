@@ -1,17 +1,159 @@
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocketServer, type WebSocket } from "ws";
 
 import { T3Code } from "../src/sdk.ts";
+
+const SCHEMA_SQL = `
+  CREATE TABLE orchestration_events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    aggregate_kind TEXT NOT NULL,
+    stream_id TEXT NOT NULL,
+    stream_version INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    command_id TEXT,
+    causation_event_id TEXT,
+    correlation_id TEXT,
+    actor_kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    metadata_json TEXT NOT NULL
+  );
+  CREATE UNIQUE INDEX idx_orch_events_stream_version
+  ON orchestration_events(aggregate_kind, stream_id, stream_version);
+  CREATE TABLE orchestration_command_receipts (
+    command_id TEXT PRIMARY KEY,
+    aggregate_kind TEXT NOT NULL,
+    aggregate_id TEXT NOT NULL,
+    accepted_at TEXT NOT NULL,
+    result_sequence INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT
+  );
+  CREATE TABLE projection_projects (
+    project_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    workspace_root TEXT NOT NULL,
+    default_model TEXT,
+    scripts_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
+  );
+  CREATE TABLE projection_threads (
+    thread_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    model TEXT NOT NULL,
+    branch TEXT,
+    worktree_path TEXT,
+    latest_turn_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT,
+    runtime_mode TEXT NOT NULL DEFAULT 'full-access',
+    interaction_mode TEXT NOT NULL DEFAULT 'default'
+  );
+  CREATE TABLE projection_thread_messages (
+    message_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    turn_id TEXT,
+    role TEXT NOT NULL,
+    text TEXT NOT NULL,
+    is_streaming INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    attachments_json TEXT
+  );
+  CREATE TABLE projection_thread_activities (
+    activity_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    turn_id TEXT,
+    tone TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    sequence INTEGER
+  );
+  CREATE TABLE projection_thread_sessions (
+    thread_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    provider_name TEXT,
+    provider_session_id TEXT,
+    provider_thread_id TEXT,
+    active_turn_id TEXT,
+    last_error TEXT,
+    updated_at TEXT NOT NULL,
+    runtime_mode TEXT NOT NULL DEFAULT 'full-access'
+  );
+  CREATE TABLE projection_turns (
+    row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT NOT NULL,
+    turn_id TEXT,
+    pending_message_id TEXT,
+    assistant_message_id TEXT,
+    state TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    started_at TEXT,
+    completed_at TEXT,
+    checkpoint_turn_count INTEGER,
+    checkpoint_ref TEXT,
+    checkpoint_status TEXT,
+    checkpoint_files_json TEXT NOT NULL,
+    source_proposed_plan_thread_id TEXT,
+    source_proposed_plan_id TEXT,
+    UNIQUE (thread_id, turn_id),
+    UNIQUE (thread_id, checkpoint_turn_count)
+  );
+  CREATE TABLE projection_pending_approvals (
+    request_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    turn_id TEXT,
+    status TEXT NOT NULL,
+    decision TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+  );
+  CREATE TABLE projection_state (
+    projector TEXT PRIMARY KEY,
+    last_applied_sequence INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE projection_thread_proposed_plans (
+    plan_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    turn_id TEXT,
+    plan_markdown TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    implemented_at TEXT,
+    implementation_thread_id TEXT
+  );
+  CREATE TABLE provider_session_runtime (
+    runtime_session_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    status TEXT NOT NULL,
+    runtime_mode TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+`;
 
 class FakeWsServer {
   readonly commands: Array<Record<string, unknown>> = [];
   readonly portPromise: Promise<number>;
   private readonly server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
 
-  constructor(private readonly response: Record<string, unknown> = { result: { sequence: 42 } }) {
+  constructor(
+    private readonly response: Record<string, unknown> = { result: { sequence: 42 } },
+    private readonly onCommand?: (command: Record<string, unknown>) => void,
+  ) {
     this.portPromise = new Promise((resolvePort) => {
       this.server.on("listening", () => {
         const address = this.server.address();
@@ -25,6 +167,7 @@ class FakeWsServer {
       socket.on("message", (data: Buffer) => {
         const message = JSON.parse(data.toString("utf8")) as { id: string; body: { command: Record<string, unknown> } };
         this.commands.push(message.body.command);
+        this.onCommand?.(message.body.command);
         socket.send(JSON.stringify({ id: message.id, ...this.response }));
       });
     });
@@ -45,13 +188,62 @@ class FakeWsServer {
 
 const tempRoots: string[] = [];
 
-function makeSdk(): { sdk: T3Code; root: string; workspace: string; db_path: string } {
+function makeDb(): { root: string; workspace: string; db_path: string } {
   const root = join(tmpdir(), `t3-code-cli-test-${Math.random().toString(36).slice(2)}`);
   const workspace = join(root, "workspace");
   const db_path = join(root, "state.sqlite");
   mkdirSync(workspace, { recursive: true });
   tempRoots.push(root);
-  return { sdk: new T3Code(db_path), root, workspace, db_path };
+  const db = new DatabaseSync(db_path);
+  db.exec(SCHEMA_SQL);
+  db.close();
+  return { root, workspace, db_path };
+}
+
+function insertProject(db_path: string, input: { id: string; title: string; workspace_root: string; default_model?: string }): void {
+  const now = "2026-03-22T00:00:00.000Z";
+  const db = new DatabaseSync(db_path);
+  db.prepare(`
+    INSERT INTO projection_projects (
+      project_id, title, workspace_root, default_model, scripts_json, created_at, updated_at, deleted_at
+    ) VALUES (?, ?, ?, ?, '[]', ?, ?, NULL)
+  `).run(input.id, input.title, input.workspace_root, input.default_model ?? null, now, now);
+  db.close();
+}
+
+function insertThread(
+  db_path: string,
+  input: { id: string; project_id: string; title: string; model?: string; runtime_mode?: string; interaction_mode?: string },
+): void {
+  const now = "2026-03-22T00:00:00.000Z";
+  const db = new DatabaseSync(db_path);
+  db.prepare(`
+    INSERT INTO projection_threads (
+      thread_id, project_id, title, model, branch, worktree_path, latest_turn_id,
+      created_at, updated_at, deleted_at, runtime_mode, interaction_mode
+    ) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, NULL, ?, ?)
+  `).run(
+    input.id,
+    input.project_id,
+    input.title,
+    input.model ?? "gpt-5.4",
+    now,
+    now,
+    input.runtime_mode ?? "full-access",
+    input.interaction_mode ?? "default",
+  );
+  db.close();
+}
+
+function insertMessage(db_path: string, input: { id: string; thread_id: string; role: string; text: string; turn_id?: string }): void {
+  const now = "2026-03-22T00:00:00.000Z";
+  const db = new DatabaseSync(db_path);
+  db.prepare(`
+    INSERT INTO projection_thread_messages (
+      message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, attachments_json
+    ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, NULL)
+  `).run(input.id, input.thread_id, input.turn_id ?? null, input.role, input.text, now, now);
+  db.close();
 }
 
 afterEach(() => {
@@ -61,246 +253,158 @@ afterEach(() => {
 });
 
 describe("T3Code TypeScript SDK", () => {
-  it("creates and reads projects", async () => {
-    const { sdk, workspace } = makeSdk();
-    const created = await sdk.projects.create({
-      workspace_root: workspace,
-      title: "Primary Project",
-      default_model: "gpt-5.4",
-      scripts: [
-        {
-          id: "test",
-          name: "Run Tests",
-          command: "pytest",
-          icon: "test",
-          runOnWorktreeCreate: false,
-        },
-      ],
-    });
+  it("throws when the database does not exist", () => {
+    const root = join(tmpdir(), `t3-code-cli-test-${Math.random().toString(36).slice(2)}`);
+    const db_path = join(root, "state.sqlite");
+    tempRoots.push(root);
 
-    const fetched = await sdk.projects.get(created.id);
-    const listed = await sdk.projects.list();
-    const byTitle = await sdk.projects.get_by_title("Primary Project");
+    expect(() => new T3Code(db_path)).toThrow(/Database does not exist/);
+  });
+
+  it("reads existing projects, threads, and messages from the T3 database", async () => {
+    const { db_path, workspace } = makeDb();
+    insertProject(db_path, { id: "project-1", title: "Primary Project", workspace_root: workspace });
+    insertThread(db_path, { id: "thread-1", project_id: "project-1", title: "Agent thread" });
+    insertMessage(db_path, { id: "message-1", thread_id: "thread-1", role: "user", text: "Build a changelog" });
+    insertMessage(db_path, { id: "message-2", thread_id: "thread-1", role: "assistant", text: "Created the changelog draft.", turn_id: "turn-1" });
+
+    const sdk = new T3Code(db_path);
+    const project = await sdk.projects.get("project-1");
     const byWorkspace = await sdk.projects.get_by_workspace_root(workspace);
+    const reused = await sdk.projects.get_or_create({ workspace_root: workspace });
+    const thread = await sdk.threads.get("thread-1");
 
-    expect(fetched?.id).toBe(created.id);
-    expect(fetched?.workspace_root).toBe(workspace);
-    expect(fetched?.scripts[0]?.command).toBe("pytest");
-    expect(listed).toHaveLength(1);
-    expect(byTitle?.id).toBe(created.id);
-    expect(byWorkspace?.id).toBe(created.id);
+    expect(project?.id).toBe("project-1");
+    expect(byWorkspace?.id).toBe("project-1");
+    expect(reused.id).toBe("project-1");
+    expect(thread?.messages.map((message) => message.role)).toEqual(["user", "assistant"]);
+    expect(() => JSON.stringify(project)).not.toThrow();
+    expect(() => JSON.stringify(thread)).not.toThrow();
   });
 
-  it("reuses an existing project via get_or_create", async () => {
-    const { sdk, workspace } = makeSdk();
-    const first = await sdk.projects.get_or_create({ workspace_root: workspace });
-    const second = await sdk.projects.get_or_create({ workspace_root: workspace });
+  it("searches and writes project files without mutating SQLite", async () => {
+    const { db_path, workspace } = makeDb();
+    insertProject(db_path, { id: "project-1", title: "Primary Project", workspace_root: workspace });
 
-    expect(first.id).toBe(second.id);
-    expect(await sdk.projects.list()).toHaveLength(1);
-  });
-
-  it("finds existing threads and chat history", async () => {
-    const { sdk, workspace } = makeSdk();
-    const project = await sdk.projects.create({ workspace_root: workspace, create_initial_thread: false });
-    const thread = await sdk.projects.open(project.id).threads.create({ title: "Agent thread" });
-    await sdk.threads.open(thread.id).messages.send("Build a changelog");
-    await sdk.threads.open(thread.id).session.set({ status: "running", active_turn_id: "turn-1" });
-    await sdk.threads.open(thread.id).messages.record_assistant({
-      turn_id: "turn-1",
-      text: "Created the changelog draft.",
-    });
-
-    const projectThreads = await sdk.projects.open(project.id).threads.list();
-    const openedThread = await sdk.projects.open(project.id).threads.open(thread.id).get();
-    const messages = await sdk.threads.open(thread.id).messages.list();
-
-    expect(projectThreads).toHaveLength(1);
-    expect(projectThreads[0]?.id).toBe(thread.id);
-    expect(openedThread.id).toBe(thread.id);
-    expect(messages.map((message) => message.role)).toEqual(["user", "assistant"]);
-    expect(messages[0]?.text).toBe("Build a changelog");
-    expect(messages[1]?.text).toBe("Created the changelog draft.");
-  });
-
-  it("creates a project and thread and sends messages", async () => {
-    const { sdk, workspace } = makeSdk();
-    const project = await sdk.projects.create({ workspace_root: workspace, create_initial_thread: false });
-    const thread = await sdk.projects.open(project.id).threads.create({
-      title: "Execution",
-      model: "gpt-5.4-mini",
-      runtime_mode: "full-access",
-      interaction_mode: "plan",
-    });
-    const message = await sdk.threads.open(thread.id).messages.send("Refactor the auth flow", {
-      provider: "codex",
-      model: "gpt-5.4-mini",
-    });
-    const session = await sdk.threads.open(thread.id).session.set({
-      status: "running",
-      provider_name: "codex",
-      active_turn_id: "turn-auth-1",
-    });
-    const assistant = await sdk.threads.open(thread.id).messages.record_assistant({
-      turn_id: "turn-auth-1",
-      text: "I updated the auth flow and added tests.",
-    });
-
-    const refreshed = await sdk.threads.get(thread.id);
-
-    expect(message.role).toBe("user");
-    expect(session.active_turn_id).toBe("turn-auth-1");
-    expect(assistant.role).toBe("assistant");
-    expect(refreshed?.latest_turn?.turn_id).toBe("turn-auth-1");
-    expect(refreshed?.messages.at(-1)?.text).toBe("I updated the auth flow and added tests.");
-  });
-
-  it("supports the direct model API", async () => {
-    const { sdk, workspace } = makeSdk();
-    const project = await sdk.projects.create({
-      workspace_root: workspace,
-      title: "t3sdk",
-      create_initial_thread: false,
-    });
-
-    const foundProject = await sdk.find_project("t3sdk");
-    const thread = await foundProject?.create_thread({ title: "Direct thread" });
-    const userMessage = await thread?.send_message("Do the work");
-    await thread?.set_session({ status: "running", provider_name: "codex", active_turn_id: "turn-1" });
-    const assistantMessage = await thread?.record_assistant_message({ turn_id: "turn-1", text: "Done." });
-    const foundThread = await foundProject?.find_thread("Direct thread");
-    const allMessages = await foundThread?.get_messages();
-
-    expect(project.id).toBe(foundProject?.id);
-    expect(userMessage?.text).toBe("Do the work");
-    expect(assistantMessage?.text).toBe("Done.");
-    expect(allMessages?.map((message) => message.role)).toEqual(["user", "assistant"]);
-  });
-
-  it("searches and writes project files", async () => {
-    const { sdk, workspace } = makeSdk();
-    const project = await sdk.projects.create({ workspace_root: workspace, create_initial_thread: false });
-
-    const initial = await sdk.projects.open(project.id).files.search_entries("main.py");
-    const writeResult = await sdk.projects.open(project.id).files.write_file("src/main.py", "print('hello')\n");
-    const afterWrite = await sdk.projects.open(project.id).files.search_entries("main.py");
+    const sdk = new T3Code(db_path);
+    const initial = await sdk.projects.open("project-1").files.search_entries("main.py");
+    const writeResult = await sdk.projects.open("project-1").files.write_file("src/main.py", "print('hello')\n");
+    const afterWrite = await sdk.projects.open("project-1").files.search_entries("main.py");
 
     expect(initial.entries).toEqual([]);
     expect(writeResult.relative_path).toBe("src/main.py");
     expect(afterWrite.entries[0]?.path).toBe("src/main.py");
-    expect(afterWrite.entries[0]?.kind).toBe("file");
   });
 
-  it("handles plans, activities, approvals, and checkpoints", async () => {
-    const { sdk, workspace } = makeSdk();
-    const project = await sdk.projects.create({ workspace_root: workspace, create_initial_thread: false });
-    const thread = await sdk.projects.open(project.id).threads.create({ title: "Workflow" });
-    await sdk.threads.open(thread.id).messages.send("Implement the workflow");
-    await sdk.threads.open(thread.id).session.set({ status: "running", active_turn_id: "turn-1" });
-    await sdk.threads.open(thread.id).messages.record_assistant({
-      turn_id: "turn-1",
-      text: "Implementation in progress",
-      streaming: true,
-    });
-    const plan = await sdk.threads.open(thread.id).proposed_plans.upsert("1. Add endpoint\n2. Add tests", {
-      turn_id: "turn-1",
-    });
-    const pendingActivity = await sdk.threads.open(thread.id).activities.append({
-      kind: "approval.requested",
-      summary: "Need approval to run migrations",
-      tone: "approval",
-      turn_id: "turn-1",
-      payload: { requestId: "approval-1", command: "alembic upgrade head" },
-    });
-    const approval = await sdk.threads.open(thread.id).approvals.respond("approval-1", "accept");
-    const resolvedActivity = await sdk.threads.open(thread.id).activities.append({
-      kind: "approval.resolved",
-      summary: "Approval granted",
-      tone: "approval",
-      turn_id: "turn-1",
-      payload: { requestId: "approval-1", decision: "accept" },
-    });
-    const checkpointTurn = await sdk.threads.open(thread.id).turns.complete_diff({
-      turn_id: "turn-1",
-      checkpoint_turn_count: 1,
-      checkpoint_ref: "checkpoint-1",
-      status: "ready",
-      assistant_message_id: thread.id,
-      files: [{ path: "src/app.py", kind: "file", additions: 12, deletions: 2 }],
-    });
+  it("rejects invalid inputs and local write attempts", async () => {
+    const { db_path, workspace } = makeDb();
+    insertProject(db_path, { id: "project-1", title: "Primary Project", workspace_root: workspace });
+    insertThread(db_path, { id: "thread-1", project_id: "project-1", title: "Validation" });
 
-    const refreshed = await sdk.threads.get(thread.id);
+    const sdk = new T3Code(db_path);
 
-    expect(plan.turn_id).toBe("turn-1");
-    expect(pendingActivity.kind).toBe("approval.requested");
-    expect(resolvedActivity.kind).toBe("approval.resolved");
-    expect(approval.status).toBe("resolved");
-    expect(checkpointTurn.checkpoint_ref).toBe("checkpoint-1");
-    expect(refreshed?.pending_approvals[0]?.decision).toBe("accept");
-    expect(refreshed?.checkpoints[0]?.files[0]?.path).toBe("src/app.py");
-  });
-
-  it("rejects invalid inputs", async () => {
-    const { sdk, workspace } = makeSdk();
-    const project = await sdk.projects.create({ workspace_root: workspace, create_initial_thread: false });
-    const thread = await sdk.projects.open(project.id).threads.create({ title: "Validation" });
-
-    await expect(sdk.projects.open(project.id).files.write_file("../outside.py", "bad")).rejects.toThrow(
+    await expect(sdk.projects.open("project-1").files.write_file("../outside.py", "bad")).rejects.toThrow(
       /relative_path must stay inside the project workspace/,
     );
-    await expect(sdk.threads.open(thread.id).messages.send("")).rejects.toThrow(/text must be a non-empty string/);
-    await expect(sdk.threads.open(thread.id).set_runtime_mode("unsafe-mode")).rejects.toThrow(/runtime_mode must be one of/);
-    await expect(sdk.threads.open(thread.id).approvals.respond("approval-1", "yes")).rejects.toThrow(/decision must be one of/);
-  });
-
-  it("dispatches thread.run to a live server", async () => {
-    const { workspace, db_path } = makeSdk();
-    const server = new FakeWsServer();
-    const port = await server.portPromise;
-    const sdk = new T3Code(db_path, { server_url: `ws://127.0.0.1:${port}`, prefer_server: false });
-    const project = await sdk.projects.create({ workspace_root: workspace, create_initial_thread: false });
-    const thread = await project.create_thread({ title: "Live Thread" });
-    const message = await thread.run("Execute the task", {
-      provider: "codex",
-      model: "gpt-5.4",
-      timeout: 10,
-    });
-
-    expect(message.text).toBe("Execute the task");
-    expect(server.commands).toHaveLength(1);
-    expect(server.commands[0]?.type).toBe("thread.turn.start");
-    expect(server.commands[0]?.threadId).toBe(thread.id);
-    expect((server.commands[0]?.message as Record<string, unknown>).text).toBe("Execute the task");
-    expect(server.commands[0]?.provider).toBe("codex");
-    await server.close();
-  });
-
-  it("surfaces the local-only project mismatch for live thread creation", async () => {
-    const { workspace, db_path } = makeSdk();
-    const sdk = new T3Code(db_path);
-    const project = await sdk.projects.create({ workspace_root: workspace, create_initial_thread: false });
-    const server = new FakeWsServer({
-      error: {
-        message: `Error: Orchestration command invariant failed (thread.create): Project '${project.id}' does not exist for command 'thread.create'.`,
-      },
-    });
-    const port = await server.portPromise;
-    const liveSdk = new T3Code(db_path, { server_url: `ws://127.0.0.1:${port}` });
-    const liveProject = await liveSdk.projects.get(project.id);
-
-    await expect(liveProject?.create_thread({ title: "Live Thread", live: true }) as Promise<unknown>).rejects.toThrow(
-      /Create the project with live=True, or disable live dispatch with live=False or T3Code\(..., prefer_server=False\)/,
+    await expect(sdk.threads.open("thread-1").messages.send("")).rejects.toThrow(/text must be a non-empty string/);
+    await expect(sdk.threads.open("thread-1").set_runtime_mode("unsafe-mode")).rejects.toThrow(/runtime_mode must be one of/);
+    await expect(sdk.threads.open("thread-1").approvals.respond("approval-1", "yes")).rejects.toThrow(/decision must be one of/);
+    await expect(sdk.projects.create({ workspace_root: workspace })).rejects.toThrow(/requires a configured T3 websocket server/);
+    await expect(sdk.projects.update("project-1", { title: "Renamed" })).rejects.toThrow(/read-only mode/);
+    await expect(sdk.threads.open("thread-1").messages.record_assistant({ turn_id: "turn-1", text: "Done" })).rejects.toThrow(
+      /read-only mode/,
     );
-    await server.close();
   });
 
-  it("enables prefer_server by default when server_url is set", async () => {
-    const { db_path } = makeSdk();
-    const server = new FakeWsServer();
+  it("dispatches project.create to the websocket server", async () => {
+    const { db_path, workspace } = makeDb();
+    const server = new FakeWsServer({ result: { sequence: 42 } }, (command) => {
+      if (command.type === "project.create") {
+        insertProject(db_path, {
+          id: String(command.projectId),
+          title: String(command.title),
+          workspace_root: String(command.workspaceRoot),
+          default_model: typeof command.defaultModel === "string" ? String(command.defaultModel) : undefined,
+        });
+      }
+    });
     const port = await server.portPromise;
     const sdk = new T3Code(db_path, { server_url: `ws://127.0.0.1:${port}` });
 
-    expect(sdk.prefer_server).toBe(true);
+    const project = await sdk.projects.create({
+      workspace_root: workspace,
+      title: "Live Project",
+      create_initial_thread: false,
+      timeout: 50,
+    });
+
+    expect(project.title).toBe("Live Project");
+    expect(server.commands[0]?.type).toBe("project.create");
     await server.close();
+  });
+
+  it("dispatches thread.create and thread.turn.start to the websocket server", async () => {
+    const { db_path, workspace } = makeDb();
+    insertProject(db_path, { id: "project-1", title: "Primary Project", workspace_root: workspace });
+    const server = new FakeWsServer({ result: { sequence: 42 } }, (command) => {
+      if (command.type === "thread.create") {
+        insertThread(db_path, {
+          id: String(command.threadId),
+          project_id: String(command.projectId),
+          title: String(command.title),
+          model: String(command.model),
+          runtime_mode: String(command.runtimeMode),
+          interaction_mode: String(command.interactionMode),
+        });
+      }
+      if (command.type === "thread.turn.start") {
+        const message = command.message as Record<string, unknown>;
+        insertMessage(db_path, {
+          id: String(message.messageId),
+          thread_id: String(command.threadId),
+          role: "user",
+          text: String(message.text),
+        });
+      }
+    });
+    const port = await server.portPromise;
+    const sdk = new T3Code(db_path, { server_url: `ws://127.0.0.1:${port}` });
+
+    const thread = await sdk.projects.open("project-1").threads.create({ title: "Live Thread", timeout: 50 });
+    const message = await sdk.threads.open(thread.id).messages.send("Execute the task", {
+      provider: "codex",
+      model: "gpt-5.4",
+      assistant_delivery_mode: "buffered",
+    });
+
+    expect(thread.title).toBe("Live Thread");
+    expect(message.text).toBe("Execute the task");
+    expect(server.commands[0]?.type).toBe("thread.create");
+    expect(server.commands[1]?.type).toBe("thread.turn.start");
+    await server.close();
+  });
+
+  it("surfaces server-side project mismatch during thread creation", async () => {
+    const { db_path, workspace } = makeDb();
+    insertProject(db_path, { id: "project-1", title: "Primary Project", workspace_root: workspace });
+    const server = new FakeWsServer({
+      error: {
+        message: "Error: Orchestration command invariant failed (thread.create): Project 'project-1' does not exist for command 'thread.create'.",
+      },
+    });
+    const port = await server.portPromise;
+    const sdk = new T3Code(db_path, { server_url: `ws://127.0.0.1:${port}` });
+
+    await expect(sdk.projects.open("project-1").threads.create({ title: "Live Thread", timeout: 50 })).rejects.toThrow(
+      /not on the server/,
+    );
+    await server.close();
+  });
+
+  it("enables prefer_server by default when server_url is set", () => {
+    const { db_path } = makeDb();
+    const sdk = new T3Code(db_path, { server_url: "ws://127.0.0.1:9999" });
+
+    expect(sdk.prefer_server).toBe(true);
   });
 });

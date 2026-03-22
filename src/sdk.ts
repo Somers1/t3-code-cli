@@ -1,6 +1,5 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { mkdtempSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
@@ -27,18 +26,20 @@ const APPROVAL_DECISIONS = new Set(["accept", "acceptForSession", "decline", "ca
 const SESSION_STATUSES = new Set(["idle", "starting", "running", "ready", "interrupted", "stopped", "error"]);
 const ACTIVITY_TONES = new Set(["info", "tool", "approval", "error"]);
 const PROJECT_SCRIPT_ICONS = new Set(["play", "test", "lint", "configure", "build", "debug"]);
-const PROJECTOR_NAMES = [
-  "projection.projects",
-  "projection.threads",
-  "projection.thread-messages",
-  "projection.thread-proposed-plans",
-  "projection.thread-activities",
-  "projection.thread-sessions",
-  "projection.thread-turns",
-  "projection.checkpoints",
-  "projection.pending-approvals",
+const REQUIRED_TABLES = [
+  "orchestration_events",
+  "orchestration_command_receipts",
+  "projection_projects",
+  "projection_threads",
+  "projection_thread_messages",
+  "projection_thread_activities",
+  "projection_thread_sessions",
+  "projection_turns",
+  "projection_pending_approvals",
+  "projection_state",
+  "projection_thread_proposed_plans",
+  "provider_session_runtime",
 ] as const;
-
 type JsonMap = Record<string, unknown>;
 type Row = Record<string, unknown>;
 
@@ -439,6 +440,19 @@ export class ProjectModel {
   async write_file(relative_path: string, contents: string): Promise<FileWriteResult> {
     return this._sdk.projects.open(this.id).files.write_file(relative_path, contents);
   }
+
+  toJSON(): Record<string, unknown> {
+    return {
+      id: this.id,
+      title: this.title,
+      workspace_root: this.workspace_root,
+      default_model: this.default_model,
+      scripts: this.scripts,
+      created_at: this.created_at,
+      updated_at: this.updated_at,
+      deleted_at: this.deleted_at,
+    };
+  }
 }
 
 export class ThreadModel {
@@ -619,6 +633,30 @@ export class ThreadModel {
   ): Promise<Message> {
     return this._sdk.threads.open(this.id).run(text, options);
   }
+
+  toJSON(): Record<string, unknown> {
+    return {
+      id: this.id,
+      project_id: this.project_id,
+      title: this.title,
+      model: this.model,
+      runtime_mode: this.runtime_mode,
+      interaction_mode: this.interaction_mode,
+      branch: this.branch,
+      worktree_path: this.worktree_path,
+      latest_turn: this.latest_turn,
+      messages: this.messages,
+      proposed_plans: this.proposed_plans,
+      activities: this.activities,
+      checkpoints: this.checkpoints,
+      turns: this.turns,
+      pending_approvals: this.pending_approvals,
+      session: this.session,
+      created_at: this.created_at,
+      updated_at: this.updated_at,
+      deleted_at: this.deleted_at,
+    };
+  }
 }
 
 export class T3ServerClient {
@@ -743,7 +781,6 @@ export class T3Code {
   constructor(
     public readonly db_path = DEFAULT_DB_PATH,
     options: {
-      initialize?: boolean;
       server_url?: string;
       server_token?: string;
       server_timeout?: number;
@@ -751,245 +788,43 @@ export class T3Code {
     } = {},
   ) {
     this.prefer_server = options.prefer_server ?? (options.server_url !== undefined);
-    if (options.initialize ?? true) {
-      this.initialize();
-    }
+    this.assert_schema();
     this.server = new T3ServerClient(options.server_url, options.server_token, options.server_timeout ?? 60_000);
     this.projects = new ProjectsManager(this);
     this.threads = new ThreadsManager(this);
-  }
-
-  initialize(): void {
-    mkdirSync(dirname(this.db_path), { recursive: true });
-    const db = this.connect();
-    try {
-      this.ensure_schema(db);
-    } finally {
-      db.close();
-    }
   }
 
   connect(): DatabaseSync {
     return new DatabaseSync(this.db_path);
   }
 
-  private ensure_schema(db: DatabaseSync): void {
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS orchestration_events (
-        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-        event_id TEXT NOT NULL UNIQUE,
-        aggregate_kind TEXT NOT NULL,
-        stream_id TEXT NOT NULL,
-        stream_version INTEGER NOT NULL,
-        event_type TEXT NOT NULL,
-        occurred_at TEXT NOT NULL,
-        command_id TEXT,
-        causation_event_id TEXT,
-        correlation_id TEXT,
-        actor_kind TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        metadata_json TEXT NOT NULL
-      );
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_orch_events_stream_version
-      ON orchestration_events(aggregate_kind, stream_id, stream_version);
-      CREATE TABLE IF NOT EXISTS orchestration_command_receipts (
-        command_id TEXT PRIMARY KEY,
-        aggregate_kind TEXT NOT NULL,
-        aggregate_id TEXT NOT NULL,
-        accepted_at TEXT NOT NULL,
-        result_sequence INTEGER NOT NULL,
-        status TEXT NOT NULL,
-        error TEXT
-      );
-      CREATE TABLE IF NOT EXISTS projection_projects (
-        project_id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        workspace_root TEXT NOT NULL,
-        default_model TEXT,
-        scripts_json TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        deleted_at TEXT
-      );
-      CREATE TABLE IF NOT EXISTS projection_threads (
-        thread_id TEXT PRIMARY KEY,
-        project_id TEXT NOT NULL,
-        title TEXT NOT NULL,
-        model TEXT NOT NULL,
-        branch TEXT,
-        worktree_path TEXT,
-        latest_turn_id TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        deleted_at TEXT,
-        runtime_mode TEXT NOT NULL DEFAULT 'full-access',
-        interaction_mode TEXT NOT NULL DEFAULT 'default'
-      );
-      CREATE TABLE IF NOT EXISTS projection_thread_messages (
-        message_id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL,
-        turn_id TEXT,
-        role TEXT NOT NULL,
-        text TEXT NOT NULL,
-        is_streaming INTEGER NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        attachments_json TEXT
-      );
-      CREATE TABLE IF NOT EXISTS projection_thread_activities (
-        activity_id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL,
-        turn_id TEXT,
-        tone TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        summary TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        sequence INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS projection_thread_sessions (
-        thread_id TEXT PRIMARY KEY,
-        status TEXT NOT NULL,
-        provider_name TEXT,
-        provider_session_id TEXT,
-        provider_thread_id TEXT,
-        active_turn_id TEXT,
-        last_error TEXT,
-        updated_at TEXT NOT NULL,
-        runtime_mode TEXT NOT NULL DEFAULT 'full-access'
-      );
-      CREATE TABLE IF NOT EXISTS projection_turns (
-        row_id INTEGER PRIMARY KEY AUTOINCREMENT,
-        thread_id TEXT NOT NULL,
-        turn_id TEXT,
-        pending_message_id TEXT,
-        assistant_message_id TEXT,
-        state TEXT NOT NULL,
-        requested_at TEXT NOT NULL,
-        started_at TEXT,
-        completed_at TEXT,
-        checkpoint_turn_count INTEGER,
-        checkpoint_ref TEXT,
-        checkpoint_status TEXT,
-        checkpoint_files_json TEXT NOT NULL,
-        source_proposed_plan_thread_id TEXT,
-        source_proposed_plan_id TEXT,
-        UNIQUE (thread_id, turn_id),
-        UNIQUE (thread_id, checkpoint_turn_count)
-      );
-      CREATE TABLE IF NOT EXISTS projection_pending_approvals (
-        request_id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL,
-        turn_id TEXT,
-        status TEXT NOT NULL,
-        decision TEXT,
-        created_at TEXT NOT NULL,
-        resolved_at TEXT
-      );
-      CREATE TABLE IF NOT EXISTS projection_state (
-        projector TEXT PRIMARY KEY,
-        last_applied_sequence INTEGER NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS projection_thread_proposed_plans (
-        plan_id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL,
-        turn_id TEXT,
-        plan_markdown TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        implemented_at TEXT,
-        implementation_thread_id TEXT
-      );
-      CREATE TABLE IF NOT EXISTS provider_session_runtime (
-        runtime_session_id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL,
-        provider TEXT NOT NULL,
-        status TEXT NOT NULL,
-        runtime_mode TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-    `);
-  }
-
-  transaction<T>(callback: (db: DatabaseSync) => T): T {
+  private assert_schema(): void {
+    if (!existsSync(this.db_path)) {
+      throw new Error(`Database does not exist: ${this.db_path}. Point T3Code at an existing T3 state database.`);
+    }
     const db = this.connect();
-    db.exec("BEGIN IMMEDIATE");
     try {
-      const result = callback(db);
-      db.exec("COMMIT");
-      db.close();
-      return result;
-    } catch (error) {
-      try {
-        db.exec("ROLLBACK");
-      } finally {
-        db.close();
+      const rows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>;
+      const tables = new Set(rows.map((row) => String(row.name)));
+      const missing = REQUIRED_TABLES.filter((name) => !tables.has(name));
+      if (missing.length > 0) {
+        throw new Error(
+          `Database schema is missing required tables: ${missing.join(", ")}. Point T3Code at an existing T3 state database.`,
+        );
       }
-      throw error;
+    } finally {
+      db.close();
     }
   }
 
-  append_event(
-    db: DatabaseSync,
-    input: {
-      aggregate_kind: string;
-      aggregate_id: string;
-      event_type: string;
-      payload: JsonMap;
-      command_id?: string;
-      occurred_at?: string;
-      causation_event_id?: string;
-      correlation_id?: string;
-      actor_kind?: string;
-      metadata?: JsonMap;
-    },
-  ): { sequence: number; event_id: string; occurred_at: string } {
-    const event_id = newId();
-    const occurred_at = input.occurred_at ?? utcNow();
-    db.prepare(`
-      INSERT INTO orchestration_events (
-        event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at,
-        command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json
-      )
-      VALUES (
-        ?, ?, ?,
-        COALESCE(
-          (SELECT stream_version + 1 FROM orchestration_events WHERE aggregate_kind = ? AND stream_id = ? ORDER BY stream_version DESC LIMIT 1),
-          0
-        ),
-        ?, ?, ?, ?, ?, ?, ?, ?
-      )
-    `).run(
-      event_id,
-      input.aggregate_kind,
-      input.aggregate_id,
-      input.aggregate_kind,
-      input.aggregate_id,
-      input.event_type,
-      occurred_at,
-      input.command_id ?? null,
-      input.causation_event_id ?? null,
-      input.correlation_id ?? input.command_id ?? null,
-      input.actor_kind ?? "client",
-      JSON.stringify(input.payload),
-      JSON.stringify(input.metadata ?? {}),
-    );
-    const row = db.prepare("SELECT last_insert_rowid() AS id").get() as Row;
-    return { sequence: Number(row.id), event_id, occurred_at };
+  require_server_mutation(action: string): void {
+    if (!this.server.enabled) {
+      throw new Error(`${action} requires a configured T3 websocket server. Local SQLite mutation is not supported.`);
+    }
   }
 
-  touch_projection_state(db: DatabaseSync, sequence: number, occurred_at: string): void {
-    const stmt = db.prepare(`
-      INSERT INTO projection_state (projector, last_applied_sequence, updated_at)
-      VALUES (?, ?, ?)
-      ON CONFLICT(projector)
-      DO UPDATE SET last_applied_sequence = excluded.last_applied_sequence, updated_at = excluded.updated_at
-    `);
-    for (const projector of PROJECTOR_NAMES) {
-      stmt.run(projector, sequence, occurred_at);
-    }
+  unsupported_mutation(action: string): never {
+    throw new Error(`${action} is not supported by this SDK in read-only mode.`);
   }
 
   project_from_row(row: Row): ProjectModel {
@@ -1189,58 +1024,6 @@ export class T3Code {
       String(row.updated_at ?? ""),
       row.deleted_at === null ? undefined : (row.deleted_at as string | undefined),
       this,
-    );
-  }
-
-  upsert_thread_row(
-    db: DatabaseSync,
-    input: {
-      thread_id: string;
-      project_id: string;
-      title: string;
-      model: string;
-      runtime_mode: string;
-      interaction_mode: string;
-      branch?: string | undefined;
-      worktree_path?: string | undefined;
-      latest_turn_id?: string | undefined;
-      created_at: string;
-      updated_at: string;
-      deleted_at?: string | undefined;
-    },
-  ): void {
-    db.prepare(`
-      INSERT INTO projection_threads (
-        thread_id, project_id, title, model, branch, worktree_path, latest_turn_id,
-        created_at, updated_at, deleted_at, runtime_mode, interaction_mode
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(thread_id)
-      DO UPDATE SET
-        project_id = excluded.project_id,
-        title = excluded.title,
-        model = excluded.model,
-        branch = excluded.branch,
-        worktree_path = excluded.worktree_path,
-        latest_turn_id = excluded.latest_turn_id,
-        created_at = excluded.created_at,
-        updated_at = excluded.updated_at,
-        deleted_at = excluded.deleted_at,
-        runtime_mode = excluded.runtime_mode,
-        interaction_mode = excluded.interaction_mode
-    `).run(
-      input.thread_id,
-      input.project_id,
-      input.title,
-      input.model,
-      input.branch ?? null,
-      input.worktree_path ?? null,
-      input.latest_turn_id ?? null,
-      input.created_at,
-      input.updated_at,
-      input.deleted_at ?? null,
-      input.runtime_mode,
-      input.interaction_mode,
     );
   }
 
@@ -1463,106 +1246,42 @@ export class ProjectsManager {
     if (options.ensure_workspace_exists && !existsSync(workspace)) {
       throw new Error(`workspace_root does not exist: ${workspace}`);
     }
+    if (options.live === false) {
+      this.sdk.unsupported_mutation("project.create with live=false");
+    }
     const normalized_title = optionalTrimmed(options.title, "title") ?? workspace.split("/").at(-1) ?? "Project";
     const normalized_model = optionalTrimmed(options.default_model ?? DEFAULT_MODEL, "default_model");
     const normalized_scripts = validateScripts(options.scripts);
-    const resolved_live = options.live ?? this.sdk.prefer_server;
+    this.sdk.require_server_mutation("project.create");
     const project_id = newId();
     const created_at = utcNow();
     const command_id = newId();
-
-    if (resolved_live) {
-      await this.sdk.server.dispatch_command({
-        type: "project.create",
-        commandId: command_id,
-        projectId: project_id,
-        title: normalized_title,
-        workspaceRoot: workspace,
-        defaultModel: normalized_model,
-        createdAt: created_at,
-      });
-      let project = await this.sdk._wait_for_project(project_id, options.timeout);
-      if (!project) {
-        throw new Error("Project dispatch succeeded but the project was not visible in the database");
-      }
-      if (options.create_initial_thread ?? true) {
-        await project.create_thread({
-          title: options.initial_thread_title ?? "New thread",
-          model: options.initial_thread_model ?? normalized_model,
-          live: true,
-          timeout: options.timeout,
-        });
-        project = this.sdk._require_project(project_id);
-      }
-      if (normalized_scripts.length > 0) {
-        project = await this.update(project.id, { scripts: normalized_scripts });
-      }
-      return project;
-    }
-
-    this.sdk.transaction((db) => {
-      const projectEvent = this.sdk.append_event(db, {
-        aggregate_kind: "project",
-        aggregate_id: project_id,
-        event_type: "project.created",
-        command_id,
-        occurred_at: created_at,
-        payload: {
-          projectId: project_id,
-          title: normalized_title,
-          workspaceRoot: workspace,
-          defaultModel: normalized_model ?? null,
-          scripts: normalized_scripts,
-          createdAt: created_at,
-          updatedAt: created_at,
-        },
-      });
-      db.prepare(`
-        INSERT INTO projection_projects (
-          project_id, title, workspace_root, default_model, scripts_json, created_at, updated_at, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
-      `).run(project_id, normalized_title, workspace, normalized_model ?? null, JSON.stringify(normalized_scripts), created_at, created_at);
-
-      let latestSequence = projectEvent.sequence;
-      let latestOccurredAt = projectEvent.occurred_at;
-      if (options.create_initial_thread ?? true) {
-        const thread_id = newId();
-        const thread_model = optionalTrimmed(options.initial_thread_model, "initial_thread_model") ?? normalized_model ?? DEFAULT_MODEL;
-        const threadEvent = this.sdk.append_event(db, {
-          aggregate_kind: "thread",
-          aggregate_id: thread_id,
-          event_type: "thread.created",
-          command_id: newId(),
-          occurred_at: created_at,
-          payload: {
-            threadId: thread_id,
-            projectId: project_id,
-            title: trimmed(options.initial_thread_title ?? "New thread", "initial_thread_title"),
-            model: thread_model,
-            runtimeMode: DEFAULT_RUNTIME_MODE,
-            interactionMode: DEFAULT_INTERACTION_MODE,
-            branch: null,
-            worktreePath: null,
-            createdAt: created_at,
-            updatedAt: created_at,
-          },
-        });
-        this.sdk.upsert_thread_row(db, {
-          thread_id,
-          project_id,
-          title: trimmed(options.initial_thread_title ?? "New thread", "initial_thread_title"),
-          model: thread_model,
-          runtime_mode: DEFAULT_RUNTIME_MODE,
-          interaction_mode: DEFAULT_INTERACTION_MODE,
-          created_at,
-          updated_at: created_at,
-        });
-        latestSequence = threadEvent.sequence;
-        latestOccurredAt = threadEvent.occurred_at;
-      }
-      this.sdk.touch_projection_state(db, latestSequence, latestOccurredAt);
+    await this.sdk.server.dispatch_command({
+      type: "project.create",
+      commandId: command_id,
+      projectId: project_id,
+      title: normalized_title,
+      workspaceRoot: workspace,
+      defaultModel: normalized_model,
+      createdAt: created_at,
     });
-    return this.sdk._require_project(project_id);
+    let project = await this.sdk._wait_for_project(project_id, options.timeout);
+    if (!project) {
+      throw new Error("Project dispatch succeeded but the project was not visible in the database");
+    }
+    if (options.create_initial_thread ?? true) {
+      await project.create_thread({
+        title: options.initial_thread_title ?? "New thread",
+        model: options.initial_thread_model ?? normalized_model,
+        live: true,
+        timeout: options.timeout,
+      });
+      project = this.sdk._require_project(project_id);
+    }
+    if (normalized_scripts.length > 0) {
+      this.sdk.unsupported_mutation("project.create with scripts");
+    }
+    return project;
   }
 
   async get_or_create(options: {
@@ -1583,76 +1302,25 @@ export class ProjectsManager {
   }
 
   async update(project_id: string, options: { title?: string; workspace_root?: string; default_model?: string; scripts?: unknown[] }): Promise<ProjectModel> {
-    const project = this.sdk._require_project(project_id);
-    const next_title = optionalTrimmed(options.title, "title");
-    const next_workspace_root = options.workspace_root !== undefined ? coercePath(options.workspace_root) : undefined;
-    const next_default_model = options.default_model !== undefined ? optionalTrimmed(options.default_model, "default_model") : undefined;
-    const next_scripts = options.scripts !== undefined ? validateScripts(options.scripts) : undefined;
-    if (next_title === undefined && next_workspace_root === undefined && options.default_model === undefined && next_scripts === undefined) {
-      return project;
+    this.sdk._require_project(project_id);
+    if (options.title !== undefined) {
+      optionalTrimmed(options.title, "title");
     }
-    const updated_at = utcNow();
-    this.sdk.transaction((db) => {
-      const event = this.sdk.append_event(db, {
-        aggregate_kind: "project",
-        aggregate_id: project.id,
-        event_type: "project.meta-updated",
-        command_id: newId(),
-        occurred_at: updated_at,
-        payload: {
-          projectId: project.id,
-          ...(next_title !== undefined ? { title: next_title } : {}),
-          ...(next_workspace_root !== undefined ? { workspaceRoot: next_workspace_root } : {}),
-          ...(options.default_model !== undefined ? { defaultModel: next_default_model ?? null } : {}),
-          ...(next_scripts !== undefined ? { scripts: next_scripts } : {}),
-          updatedAt: updated_at,
-        },
-      });
-      db.prepare(`
-        UPDATE projection_projects
-        SET title = ?, workspace_root = ?, default_model = ?, scripts_json = ?, updated_at = ?
-        WHERE project_id = ?
-      `).run(
-        next_title ?? project.title,
-        next_workspace_root ?? project.workspace_root,
-        options.default_model !== undefined ? (next_default_model ?? null) : (project.default_model ?? null),
-        JSON.stringify(
-          next_scripts ??
-            project.scripts.map((script) => ({
-              id: script.id,
-              name: script.name,
-              command: script.command,
-              icon: script.icon,
-              runOnWorktreeCreate: script.run_on_worktree_create,
-            })),
-        ),
-        updated_at,
-        project.id,
-      );
-      this.sdk.touch_projection_state(db, event.sequence, event.occurred_at);
-    });
-    return this.sdk._require_project(project.id);
+    if (options.workspace_root !== undefined) {
+      coercePath(options.workspace_root);
+    }
+    if (options.default_model !== undefined) {
+      optionalTrimmed(options.default_model, "default_model");
+    }
+    if (options.scripts !== undefined) {
+      validateScripts(options.scripts);
+    }
+    this.sdk.unsupported_mutation("project.update");
   }
 
   async delete(project_id: string): Promise<void> {
-    const project = this.sdk._require_project(project_id);
-    const deleted_at = utcNow();
-    this.sdk.transaction((db) => {
-      const event = this.sdk.append_event(db, {
-        aggregate_kind: "project",
-        aggregate_id: project.id,
-        event_type: "project.deleted",
-        command_id: newId(),
-        occurred_at: deleted_at,
-        payload: { projectId: project.id, deletedAt: deleted_at },
-      });
-      db.prepare("UPDATE projection_projects SET deleted_at = ?, updated_at = ? WHERE project_id = ?").run(
-        deleted_at,
-        deleted_at,
-        project.id,
-      );
-      this.sdk.touch_projection_state(db, event.sequence, event.occurred_at);
-    });
+    this.sdk._require_project(project_id);
+    this.sdk.unsupported_mutation("project.delete");
   }
 }
 
@@ -1740,79 +1408,43 @@ export class ProjectThreadsManager {
     );
     const normalized_branch = optionalTrimmed(options.branch, "branch");
     const normalized_worktree_path = optionalTrimmed(options.worktree_path, "worktree_path");
-    const resolved_live = options.live ?? this.sdk.prefer_server;
+    if (options.live === false) {
+      this.sdk.unsupported_mutation("thread.create with live=false");
+    }
+    this.sdk.require_server_mutation("thread.create");
     const thread_id = newId();
     const created_at = utcNow();
-
-    if (resolved_live) {
-      try {
-        await this.sdk.server.dispatch_command({
-          type: "thread.create",
-          commandId: newId(),
-          threadId: thread_id,
-          projectId: project.id,
-          title: normalized_title,
-          model: normalized_model,
-          runtimeMode: normalized_runtime_mode,
-          interactionMode: normalized_interaction_mode,
-          branch: normalized_branch ?? null,
-          worktreePath: normalized_worktree_path ?? null,
-          createdAt: created_at,
-        });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (
-          message.includes("Orchestration command invariant failed (thread.create)") &&
-          message.includes(`Project '${project.id}' does not exist`)
-        ) {
-          throw new Error(
-            "Cannot create a live thread for a project that only exists in the local SDK database. Create the project with live=True, or disable live dispatch with live=False or T3Code(..., prefer_server=False).",
-          );
-        }
-        throw error;
-      }
-      const thread = await this.sdk._wait_for_thread(thread_id, options.timeout);
-      if (!thread) {
-        throw new Error("Thread dispatch succeeded but the thread was not visible in the database");
-      }
-      return thread;
-    }
-
-    this.sdk.transaction((db) => {
-      const event = this.sdk.append_event(db, {
-        aggregate_kind: "thread",
-        aggregate_id: thread_id,
-        event_type: "thread.created",
-        command_id: newId(),
-        occurred_at: created_at,
-        payload: {
-          threadId: thread_id,
-          projectId: project.id,
-          title: normalized_title,
-          model: normalized_model,
-          runtimeMode: normalized_runtime_mode,
-          interactionMode: normalized_interaction_mode,
-          branch: normalized_branch ?? null,
-          worktreePath: normalized_worktree_path ?? null,
-          createdAt: created_at,
-          updatedAt: created_at,
-        },
-      });
-      this.sdk.upsert_thread_row(db, {
-        thread_id,
-        project_id: project.id,
+    try {
+      await this.sdk.server.dispatch_command({
+        type: "thread.create",
+        commandId: newId(),
+        threadId: thread_id,
+        projectId: project.id,
         title: normalized_title,
         model: normalized_model,
-        runtime_mode: normalized_runtime_mode,
-        interaction_mode: normalized_interaction_mode,
-        branch: normalized_branch,
-        worktree_path: normalized_worktree_path,
-        created_at,
-        updated_at: created_at,
+        runtimeMode: normalized_runtime_mode,
+        interactionMode: normalized_interaction_mode,
+        branch: normalized_branch ?? null,
+        worktreePath: normalized_worktree_path ?? null,
+        createdAt: created_at,
       });
-      this.sdk.touch_projection_state(db, event.sequence, event.occurred_at);
-    });
-    return this.sdk._require_thread(thread_id);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (
+        message.includes("Orchestration command invariant failed (thread.create)") &&
+        message.includes(`Project '${project.id}' does not exist`)
+      ) {
+        throw new Error(
+          "Cannot create a live thread for a project that only exists in the T3 database locally but not on the server.",
+        );
+      }
+      throw error;
+    }
+    const thread = await this.sdk._wait_for_thread(thread_id, options.timeout);
+    if (!thread) {
+      throw new Error("Thread dispatch succeeded but the thread was not visible in the database");
+    }
+    return thread;
   }
 
   async get_or_create(options: { title: string; model?: string }): Promise<ThreadModel> {
@@ -1953,143 +1585,37 @@ export class ThreadHandle {
   }
 
   async update(options: { title?: string; model?: string; branch?: string; worktree_path?: string }): Promise<ThreadModel> {
-    const thread = this.sdk._require_thread(this.id);
-    const next_title = optionalTrimmed(options.title, "title");
-    const next_model = optionalTrimmed(options.model, "model");
-    const next_branch = options.branch !== undefined ? optionalTrimmed(options.branch, "branch") : undefined;
-    const next_worktree_path =
-      options.worktree_path !== undefined ? optionalTrimmed(options.worktree_path, "worktree_path") : undefined;
-    if (next_title === undefined && next_model === undefined && options.branch === undefined && options.worktree_path === undefined) {
-      return thread;
+    this.sdk._require_thread(this.id);
+    if (options.title !== undefined) {
+      optionalTrimmed(options.title, "title");
     }
-    const updated_at = utcNow();
-    this.sdk.transaction((db) => {
-      const event = this.sdk.append_event(db, {
-        aggregate_kind: "thread",
-        aggregate_id: thread.id,
-        event_type: "thread.meta-updated",
-        command_id: newId(),
-        occurred_at: updated_at,
-        payload: {
-          threadId: thread.id,
-          ...(next_title !== undefined ? { title: next_title } : {}),
-          ...(next_model !== undefined ? { model: next_model } : {}),
-          ...(options.branch !== undefined ? { branch: next_branch ?? null } : {}),
-          ...(options.worktree_path !== undefined ? { worktreePath: next_worktree_path ?? null } : {}),
-          updatedAt: updated_at,
-        },
-      });
-      this.sdk.upsert_thread_row(db, {
-        thread_id: thread.id,
-        project_id: thread.project_id,
-        title: next_title ?? thread.title,
-        model: next_model ?? thread.model,
-        runtime_mode: thread.runtime_mode,
-        interaction_mode: thread.interaction_mode,
-        branch: options.branch !== undefined ? next_branch : thread.branch,
-        worktree_path: options.worktree_path !== undefined ? next_worktree_path : thread.worktree_path,
-        latest_turn_id: thread.latest_turn?.turn_id,
-        created_at: thread.created_at,
-        updated_at,
-        deleted_at: thread.deleted_at,
-      });
-      this.sdk.touch_projection_state(db, event.sequence, event.occurred_at);
-    });
-    return this.sdk._require_thread(thread.id);
+    if (options.model !== undefined) {
+      optionalTrimmed(options.model, "model");
+    }
+    if (options.branch !== undefined) {
+      optionalTrimmed(options.branch, "branch");
+    }
+    if (options.worktree_path !== undefined) {
+      optionalTrimmed(options.worktree_path, "worktree_path");
+    }
+    this.sdk.unsupported_mutation("thread.update");
   }
 
   async set_runtime_mode(runtime_mode: string): Promise<ThreadModel> {
-    const thread = this.sdk._require_thread(this.id);
-    const normalized = validateEnum(runtime_mode, "runtime_mode", RUNTIME_MODES);
-    const updated_at = utcNow();
-    this.sdk.transaction((db) => {
-      const event = this.sdk.append_event(db, {
-        aggregate_kind: "thread",
-        aggregate_id: thread.id,
-        event_type: "thread.runtime-mode-set",
-        command_id: newId(),
-        occurred_at: updated_at,
-        payload: { threadId: thread.id, runtimeMode: normalized, updatedAt: updated_at },
-      });
-      this.sdk.upsert_thread_row(db, {
-        thread_id: thread.id,
-        project_id: thread.project_id,
-        title: thread.title,
-        model: thread.model,
-        runtime_mode: normalized,
-        interaction_mode: thread.interaction_mode,
-        branch: thread.branch,
-        worktree_path: thread.worktree_path,
-        latest_turn_id: thread.latest_turn?.turn_id,
-        created_at: thread.created_at,
-        updated_at,
-        deleted_at: thread.deleted_at,
-      });
-      this.sdk.touch_projection_state(db, event.sequence, event.occurred_at);
-    });
-    return this.sdk._require_thread(thread.id);
+    this.sdk._require_thread(this.id);
+    validateEnum(runtime_mode, "runtime_mode", RUNTIME_MODES);
+    this.sdk.unsupported_mutation("thread.set_runtime_mode");
   }
 
   async set_interaction_mode(interaction_mode: string): Promise<ThreadModel> {
-    const thread = this.sdk._require_thread(this.id);
-    const normalized = validateEnum(interaction_mode, "interaction_mode", INTERACTION_MODES);
-    const updated_at = utcNow();
-    this.sdk.transaction((db) => {
-      const event = this.sdk.append_event(db, {
-        aggregate_kind: "thread",
-        aggregate_id: thread.id,
-        event_type: "thread.interaction-mode-set",
-        command_id: newId(),
-        occurred_at: updated_at,
-        payload: { threadId: thread.id, interactionMode: normalized, updatedAt: updated_at },
-      });
-      this.sdk.upsert_thread_row(db, {
-        thread_id: thread.id,
-        project_id: thread.project_id,
-        title: thread.title,
-        model: thread.model,
-        runtime_mode: thread.runtime_mode,
-        interaction_mode: normalized,
-        branch: thread.branch,
-        worktree_path: thread.worktree_path,
-        latest_turn_id: thread.latest_turn?.turn_id,
-        created_at: thread.created_at,
-        updated_at,
-        deleted_at: thread.deleted_at,
-      });
-      this.sdk.touch_projection_state(db, event.sequence, event.occurred_at);
-    });
-    return this.sdk._require_thread(thread.id);
+    this.sdk._require_thread(this.id);
+    validateEnum(interaction_mode, "interaction_mode", INTERACTION_MODES);
+    this.sdk.unsupported_mutation("thread.set_interaction_mode");
   }
 
   async delete(): Promise<void> {
-    const thread = this.sdk._require_thread(this.id);
-    const deleted_at = utcNow();
-    this.sdk.transaction((db) => {
-      const event = this.sdk.append_event(db, {
-        aggregate_kind: "thread",
-        aggregate_id: thread.id,
-        event_type: "thread.deleted",
-        command_id: newId(),
-        occurred_at: deleted_at,
-        payload: { threadId: thread.id, deletedAt: deleted_at },
-      });
-      this.sdk.upsert_thread_row(db, {
-        thread_id: thread.id,
-        project_id: thread.project_id,
-        title: thread.title,
-        model: thread.model,
-        runtime_mode: thread.runtime_mode,
-        interaction_mode: thread.interaction_mode,
-        branch: thread.branch,
-        worktree_path: thread.worktree_path,
-        latest_turn_id: thread.latest_turn?.turn_id,
-        created_at: thread.created_at,
-        updated_at: deleted_at,
-        deleted_at,
-      });
-      this.sdk.touch_projection_state(db, event.sequence, event.occurred_at);
-    });
+    this.sdk._require_thread(this.id);
+    this.sdk.unsupported_mutation("thread.delete");
   }
 
   async run(
@@ -2219,121 +1745,7 @@ export class ThreadMessagesManager {
       source_proposed_plan_id?: string;
     } = {},
   ): Promise<Message> {
-    if (options.run) {
-      return new ThreadHandle(this.sdk, this.thread_id).run(text, options);
-    }
-    const thread = this.sdk._require_thread(this.thread_id);
-    if (typeof text !== "string") {
-      throw new TypeError("text must be a string");
-    }
-    if (!text.trim()) {
-      throw new Error("text must be a non-empty string");
-    }
-    if (text.length > MAX_INPUT_CHARS) {
-      throw new Error(`text must be at most ${MAX_INPUT_CHARS} characters`);
-    }
-    const normalized_attachments = validateAttachments(options.attachments);
-    const normalized_provider = options.provider ? validateEnum(options.provider, "provider", PROVIDERS) : undefined;
-    const normalized_model = optionalTrimmed(options.model, "model");
-    const normalized_model_options = validateJsonMapping(options.model_options, "model_options");
-    const normalized_provider_options = validateJsonMapping(options.provider_options, "provider_options");
-    const normalized_delivery_mode = validateEnum(
-      options.assistant_delivery_mode ?? DEFAULT_ASSISTANT_DELIVERY_MODE,
-      "assistant_delivery_mode",
-      ASSISTANT_DELIVERY_MODES,
-    );
-    const source_thread_id = optionalTrimmed(options.source_proposed_plan_thread_id, "source_proposed_plan_thread_id");
-    const source_plan_id = optionalTrimmed(options.source_proposed_plan_id, "source_proposed_plan_id");
-    if ((source_thread_id === undefined) !== (source_plan_id === undefined)) {
-      throw new Error("source_proposed_plan_thread_id and source_proposed_plan_id must be provided together");
-    }
-    const now = utcNow();
-    const message_id = optionalTrimmed(options.message_id, "message_id") ?? newId();
-    const command_id = newId();
-
-    this.sdk.transaction((db) => {
-      const user_event = this.sdk.append_event(db, {
-        aggregate_kind: "thread",
-        aggregate_id: thread.id,
-        event_type: "thread.message-sent",
-        command_id,
-        occurred_at: now,
-        payload: {
-          threadId: thread.id,
-          messageId: message_id,
-          role: "user",
-          text,
-          attachments: normalized_attachments,
-          turnId: null,
-          streaming: false,
-          createdAt: now,
-          updatedAt: now,
-        },
-      });
-      db.prepare(`
-        INSERT INTO projection_thread_messages (
-          message_id, thread_id, turn_id, role, text, attachments_json, is_streaming, created_at, updated_at
-        )
-        VALUES (?, ?, NULL, 'user', ?, ?, 0, ?, ?)
-        ON CONFLICT(message_id)
-        DO UPDATE SET
-          thread_id = excluded.thread_id,
-          turn_id = excluded.turn_id,
-          role = excluded.role,
-          text = excluded.text,
-          attachments_json = excluded.attachments_json,
-          is_streaming = excluded.is_streaming,
-          created_at = excluded.created_at,
-          updated_at = excluded.updated_at
-      `).run(message_id, thread.id, text, normalized_attachments.length > 0 ? JSON.stringify(normalized_attachments) : null, now, now);
-
-      const turn_event = this.sdk.append_event(db, {
-        aggregate_kind: "thread",
-        aggregate_id: thread.id,
-        event_type: "thread.turn-start-requested",
-        command_id,
-        occurred_at: now,
-        causation_event_id: user_event.event_id,
-        payload: {
-          threadId: thread.id,
-          messageId: message_id,
-          ...(normalized_provider ? { provider: normalized_provider } : {}),
-          ...(normalized_model ? { model: normalized_model } : {}),
-          ...(normalized_model_options ? { modelOptions: normalized_model_options } : {}),
-          ...(normalized_provider_options ? { providerOptions: normalized_provider_options } : {}),
-          assistantDeliveryMode: normalized_delivery_mode,
-          runtimeMode: thread.runtime_mode,
-          interactionMode: thread.interaction_mode,
-          ...(source_thread_id && source_plan_id
-            ? { sourceProposedPlan: { threadId: source_thread_id, planId: source_plan_id } }
-            : {}),
-          createdAt: now,
-        },
-      });
-
-      db.prepare(`
-        DELETE FROM projection_turns
-        WHERE thread_id = ? AND turn_id IS NULL AND state = 'pending' AND checkpoint_turn_count IS NULL
-      `).run(thread.id);
-      db.prepare(`
-        INSERT INTO projection_turns (
-          thread_id, turn_id, pending_message_id, source_proposed_plan_thread_id, source_proposed_plan_id,
-          assistant_message_id, state, requested_at, started_at, completed_at, checkpoint_turn_count,
-          checkpoint_ref, checkpoint_status, checkpoint_files_json
-        )
-        VALUES (?, NULL, ?, ?, ?, NULL, 'pending', ?, NULL, NULL, NULL, NULL, NULL, '[]')
-      `).run(thread.id, message_id, source_thread_id ?? null, source_plan_id ?? null, now);
-      db.prepare(`UPDATE projection_threads SET updated_at = ? WHERE thread_id = ?`).run(now, thread.id);
-      this.sdk.touch_projection_state(db, turn_event.sequence, turn_event.occurred_at);
-    });
-
-    const db = this.sdk.connect();
-    try {
-      const row = db.prepare("SELECT * FROM projection_thread_messages WHERE message_id = ?").get(message_id) as Row;
-      return this.sdk.message_from_row(row);
-    } finally {
-      db.close();
-    }
+    return new ThreadHandle(this.sdk, this.thread_id).run(text, options);
   }
 
   async record_assistant(options: {
@@ -2343,116 +1755,13 @@ export class ThreadMessagesManager {
     attachments?: unknown[];
     streaming?: boolean;
   }): Promise<Message> {
-    const thread = this.sdk._require_thread(this.thread_id);
-    const normalized_turn_id = trimmed(options.turn_id, "turn_id");
+    this.sdk._require_thread(this.thread_id);
+    trimmed(options.turn_id, "turn_id");
     if (typeof options.text !== "string") {
       throw new TypeError("text must be a string");
     }
-    const normalized_attachments = validateAttachments(options.attachments);
-    const message_id = optionalTrimmed(options.message_id, "message_id") ?? newId();
-    const now = utcNow();
-    this.sdk.transaction((db) => {
-      const event = this.sdk.append_event(db, {
-        aggregate_kind: "thread",
-        aggregate_id: thread.id,
-        event_type: "thread.message-sent",
-        command_id: `server:${newId()}`,
-        occurred_at: now,
-        payload: {
-          threadId: thread.id,
-          messageId: message_id,
-          role: "assistant",
-          text: options.text,
-          ...(normalized_attachments.length > 0 ? { attachments: normalized_attachments } : {}),
-          turnId: normalized_turn_id,
-          streaming: Boolean(options.streaming),
-          createdAt: now,
-          updatedAt: now,
-        },
-      });
-      const existing = db.prepare("SELECT * FROM projection_thread_messages WHERE message_id = ?").get(message_id) as Row | undefined;
-      const next_text =
-        existing && options.streaming ? `${String(existing.text ?? "")}${options.text}` : options.text || String(existing?.text ?? "");
-      const next_attachments =
-        normalized_attachments.length > 0 ? normalized_attachments : existing ? jsonLoads(existing.attachments_json, []) : undefined;
-      db.prepare(`
-        INSERT INTO projection_thread_messages (
-          message_id, thread_id, turn_id, role, text, attachments_json, is_streaming, created_at, updated_at
-        )
-        VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, ?)
-        ON CONFLICT(message_id)
-        DO UPDATE SET
-          thread_id = excluded.thread_id,
-          turn_id = excluded.turn_id,
-          role = excluded.role,
-          text = excluded.text,
-          attachments_json = COALESCE(excluded.attachments_json, projection_thread_messages.attachments_json),
-          is_streaming = excluded.is_streaming,
-          created_at = projection_thread_messages.created_at,
-          updated_at = excluded.updated_at
-      `).run(
-        message_id,
-        thread.id,
-        normalized_turn_id,
-        next_text,
-        next_attachments ? JSON.stringify(next_attachments) : null,
-        options.streaming ? 1 : 0,
-        existing ? String(existing.created_at ?? now) : now,
-        now,
-      );
-      const turn_row = db.prepare("SELECT * FROM projection_turns WHERE thread_id = ? AND turn_id = ?").get(thread.id, normalized_turn_id) as Row | undefined;
-      if (!turn_row) {
-        db.prepare(`
-          INSERT INTO projection_turns (
-            thread_id, turn_id, pending_message_id, source_proposed_plan_thread_id, source_proposed_plan_id,
-            assistant_message_id, state, requested_at, started_at, completed_at, checkpoint_turn_count,
-            checkpoint_ref, checkpoint_status, checkpoint_files_json
-          )
-          VALUES (?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, NULL, NULL, NULL, '[]')
-        `).run(
-          thread.id,
-          normalized_turn_id,
-          message_id,
-          options.streaming ? "running" : "completed",
-          now,
-          now,
-          options.streaming ? null : now,
-        );
-      } else {
-        let next_state = String(turn_row.state);
-        if (!options.streaming && next_state !== "interrupted" && next_state !== "error") {
-          next_state = "completed";
-        }
-        db.prepare(`
-          UPDATE projection_turns
-          SET assistant_message_id = ?, state = ?, started_at = COALESCE(started_at, ?),
-              requested_at = COALESCE(requested_at, ?), completed_at = ?
-          WHERE thread_id = ? AND turn_id = ?
-        `).run(
-          message_id,
-          next_state,
-          now,
-          now,
-          options.streaming ? null : String(turn_row.completed_at ?? now),
-          thread.id,
-          normalized_turn_id,
-        );
-      }
-      db.prepare("UPDATE projection_threads SET latest_turn_id = ?, updated_at = ? WHERE thread_id = ?").run(
-        normalized_turn_id,
-        now,
-        thread.id,
-      );
-      this.sdk.touch_projection_state(db, event.sequence, event.occurred_at);
-    });
-
-    const db = this.sdk.connect();
-    try {
-      const row = db.prepare("SELECT * FROM projection_thread_messages WHERE message_id = ?").get(message_id) as Row;
-      return this.sdk.message_from_row(row);
-    } finally {
-      db.close();
-    }
+    validateAttachments(options.attachments);
+    this.sdk.unsupported_mutation("thread.messages.record_assistant");
   }
 }
 
@@ -2482,128 +1791,20 @@ export class ThreadActivitiesManager {
     sequence?: number;
     activity_id?: string;
   }): Promise<ThreadActivity> {
-    const thread = this.sdk._require_thread(this.thread_id);
-    const normalized_kind = trimmed(options.kind, "kind");
-    const normalized_summary = trimmed(options.summary, "summary");
+    this.sdk._require_thread(this.thread_id);
     const normalized_payload = options.payload ?? {};
+    trimmed(options.kind, "kind");
+    trimmed(options.summary, "summary");
     if (typeof normalized_payload !== "object" || Array.isArray(normalized_payload)) {
       throw new TypeError("payload must be a dictionary");
     }
-    const normalized_tone = validateEnum(options.tone ?? "info", "tone", ACTIVITY_TONES);
-    const normalized_turn_id = optionalTrimmed(options.turn_id, "turn_id");
+    validateEnum(options.tone ?? "info", "tone", ACTIVITY_TONES);
+    optionalTrimmed(options.turn_id, "turn_id");
     if (options.sequence !== undefined && (!Number.isInteger(options.sequence) || options.sequence < 0)) {
       throw new Error("sequence must be a non-negative integer");
     }
-    const activity_id = optionalTrimmed(options.activity_id, "activity_id") ?? newId();
-    const created_at = utcNow();
-    this.sdk.transaction((db) => {
-      const event = this.sdk.append_event(db, {
-        aggregate_kind: "thread",
-        aggregate_id: thread.id,
-        event_type: "thread.activity-appended",
-        command_id: `server:${newId()}`,
-        occurred_at: created_at,
-        metadata: typeof normalized_payload.requestId === "string" ? { requestId: normalized_payload.requestId } : {},
-        payload: {
-          threadId: thread.id,
-          activity: {
-            id: activity_id,
-            tone: normalized_tone,
-            kind: normalized_kind,
-            summary: normalized_summary,
-            payload: normalized_payload,
-            turnId: normalized_turn_id ?? null,
-            ...(options.sequence !== undefined ? { sequence: options.sequence } : {}),
-            createdAt: created_at,
-          },
-        },
-      });
-      db.prepare(`
-        INSERT INTO projection_thread_activities (
-          activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at, sequence
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(activity_id)
-        DO UPDATE SET
-          thread_id = excluded.thread_id,
-          turn_id = excluded.turn_id,
-          tone = excluded.tone,
-          kind = excluded.kind,
-          summary = excluded.summary,
-          payload_json = excluded.payload_json,
-          created_at = excluded.created_at,
-          sequence = excluded.sequence
-      `).run(
-        activity_id,
-        thread.id,
-        normalized_turn_id ?? null,
-        normalized_tone,
-        normalized_kind,
-        normalized_summary,
-        JSON.stringify(normalized_payload),
-        created_at,
-        options.sequence ?? null,
-      );
-
-      const request_id = normalized_payload.requestId;
-      if (typeof request_id === "string") {
-        const existing = db.prepare("SELECT * FROM projection_pending_approvals WHERE request_id = ?").get(request_id) as Row | undefined;
-        if (normalized_kind === "approval.resolved") {
-          const decision = typeof normalized_payload.decision === "string" && APPROVAL_DECISIONS.has(normalized_payload.decision)
-            ? normalized_payload.decision
-            : null;
-          db.prepare(`
-            INSERT INTO projection_pending_approvals (request_id, thread_id, turn_id, status, decision, created_at, resolved_at)
-            VALUES (?, ?, ?, 'resolved', ?, ?, ?)
-            ON CONFLICT(request_id)
-            DO UPDATE SET
-              thread_id = excluded.thread_id,
-              turn_id = excluded.turn_id,
-              status = excluded.status,
-              decision = excluded.decision,
-              created_at = projection_pending_approvals.created_at,
-              resolved_at = excluded.resolved_at
-          `).run(
-            request_id,
-            existing ? String(existing.thread_id ?? thread.id) : thread.id,
-            existing?.turn_id !== undefined && existing?.turn_id !== null
-              ? String(existing.turn_id)
-              : (normalized_turn_id ?? null),
-            decision,
-            existing ? String(existing.created_at ?? created_at) : created_at,
-            created_at,
-          );
-        } else if (!existing || existing.status !== "resolved") {
-          db.prepare(`
-            INSERT INTO projection_pending_approvals (request_id, thread_id, turn_id, status, decision, created_at, resolved_at)
-            VALUES (?, ?, ?, 'pending', NULL, ?, NULL)
-            ON CONFLICT(request_id)
-            DO UPDATE SET
-              thread_id = excluded.thread_id,
-              turn_id = excluded.turn_id,
-              status = excluded.status,
-              decision = NULL,
-              created_at = projection_pending_approvals.created_at,
-              resolved_at = NULL
-          `).run(
-            request_id,
-            thread.id,
-            normalized_turn_id ?? null,
-            existing ? String(existing.created_at ?? created_at) : created_at,
-          );
-        }
-      }
-
-      db.prepare("UPDATE projection_threads SET updated_at = ? WHERE thread_id = ?").run(created_at, thread.id);
-      this.sdk.touch_projection_state(db, event.sequence, event.occurred_at);
-    });
-    const db = this.sdk.connect();
-    try {
-      const row = db.prepare("SELECT * FROM projection_thread_activities WHERE activity_id = ?").get(activity_id) as Row;
-      return this.sdk.activity_from_row(row);
-    } finally {
-      db.close();
-    }
+    optionalTrimmed(options.activity_id, "activity_id");
+    this.sdk.unsupported_mutation("thread.activities.append");
   }
 }
 
@@ -2625,136 +1826,23 @@ export class ThreadSessionManager {
     last_error?: string;
   }): Promise<Session> {
     const thread = this.sdk._require_thread(this.thread_id);
-    const normalized_status = validateEnum(options.status, "status", SESSION_STATUSES);
-    const normalized_provider_name = optionalTrimmed(options.provider_name, "provider_name");
-    const normalized_runtime_mode =
-      options.runtime_mode !== undefined
-        ? validateEnum(options.runtime_mode, "runtime_mode", RUNTIME_MODES)
-        : thread.runtime_mode;
-    const normalized_active_turn_id = optionalTrimmed(options.active_turn_id, "active_turn_id");
-    const normalized_last_error = options.last_error !== undefined ? optionalTrimmed(options.last_error, "last_error") : undefined;
-    const updated_at = utcNow();
-
-    this.sdk.transaction((db) => {
-      const event = this.sdk.append_event(db, {
-        aggregate_kind: "thread",
-        aggregate_id: thread.id,
-        event_type: "thread.session-set",
-        command_id: `server:${newId()}`,
-        occurred_at: updated_at,
-        payload: {
-          threadId: thread.id,
-          session: {
-            threadId: thread.id,
-            status: normalized_status,
-            providerName: normalized_provider_name ?? null,
-            runtimeMode: normalized_runtime_mode,
-            activeTurnId: normalized_active_turn_id ?? null,
-            lastError: normalized_last_error ?? null,
-            updatedAt: updated_at,
-          },
-        },
-      });
-      db.prepare(`
-        INSERT INTO projection_thread_sessions (
-          thread_id, status, provider_name, runtime_mode, active_turn_id, last_error, updated_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(thread_id)
-        DO UPDATE SET
-          status = excluded.status,
-          provider_name = excluded.provider_name,
-          runtime_mode = excluded.runtime_mode,
-          active_turn_id = excluded.active_turn_id,
-          last_error = excluded.last_error,
-          updated_at = excluded.updated_at
-      `).run(thread.id, normalized_status, normalized_provider_name ?? null, normalized_runtime_mode, normalized_active_turn_id ?? null, normalized_last_error ?? null, updated_at);
-
-      if (normalized_active_turn_id && normalized_status === "running") {
-        const pending = db.prepare(`
-          SELECT * FROM projection_turns
-          WHERE thread_id = ? AND turn_id IS NULL AND state = 'pending' AND checkpoint_turn_count IS NULL
-          ORDER BY requested_at DESC LIMIT 1
-        `).get(thread.id) as Row | undefined;
-        const existing_turn = db.prepare(`
-          SELECT * FROM projection_turns WHERE thread_id = ? AND turn_id = ?
-        `).get(thread.id, normalized_active_turn_id) as Row | undefined;
-        const requested_at = String(pending?.requested_at ?? updated_at);
-        const pending_message_id = pending?.pending_message_id ?? null;
-        const source_plan_thread = pending?.source_proposed_plan_thread_id ?? null;
-        const source_plan_id = pending?.source_proposed_plan_id ?? null;
-        if (!existing_turn) {
-          db.prepare(`
-            INSERT INTO projection_turns (
-              thread_id, turn_id, pending_message_id, source_proposed_plan_thread_id, source_proposed_plan_id,
-              assistant_message_id, state, requested_at, started_at, completed_at, checkpoint_turn_count,
-              checkpoint_ref, checkpoint_status, checkpoint_files_json
-            )
-            VALUES (?, ?, ?, ?, ?, NULL, 'running', ?, ?, NULL, NULL, NULL, NULL, '[]')
-          `).run(
-            thread.id,
-            normalized_active_turn_id,
-            pending_message_id === null ? null : String(pending_message_id),
-            source_plan_thread === null ? null : String(source_plan_thread),
-            source_plan_id === null ? null : String(source_plan_id),
-            requested_at,
-            requested_at,
-          );
-        } else {
-          db.prepare(`
-            UPDATE projection_turns
-            SET
-              pending_message_id = COALESCE(pending_message_id, ?),
-              source_proposed_plan_thread_id = COALESCE(source_proposed_plan_thread_id, ?),
-              source_proposed_plan_id = COALESCE(source_proposed_plan_id, ?),
-              state = CASE WHEN state IN ('completed', 'error') THEN state ELSE 'running' END,
-              requested_at = COALESCE(requested_at, ?),
-              started_at = COALESCE(started_at, ?)
-            WHERE thread_id = ? AND turn_id = ?
-          `).run(
-            pending_message_id === null ? null : String(pending_message_id),
-            source_plan_thread === null ? null : String(source_plan_thread),
-            source_plan_id === null ? null : String(source_plan_id),
-            requested_at,
-            requested_at,
-            thread.id,
-            normalized_active_turn_id,
-          );
-        }
-        if (pending?.row_id !== undefined) {
-          db.prepare(`DELETE FROM projection_turns WHERE row_id = ?`).run(Number(pending.row_id));
-        }
-        db.prepare(`UPDATE projection_threads SET latest_turn_id = ?, updated_at = ? WHERE thread_id = ?`).run(
-          normalized_active_turn_id,
-          updated_at,
-          thread.id,
-        );
-      } else {
-        db.prepare(`UPDATE projection_threads SET updated_at = ? WHERE thread_id = ?`).run(updated_at, thread.id);
-      }
-      this.sdk.touch_projection_state(db, event.sequence, event.occurred_at);
-    });
-    const session = await this.get();
-    if (!session) {
-      throw new Error("failed to load session after write");
+    validateEnum(options.status, "status", SESSION_STATUSES);
+    optionalTrimmed(options.provider_name, "provider_name");
+    if (options.runtime_mode !== undefined) {
+      validateEnum(options.runtime_mode, "runtime_mode", RUNTIME_MODES);
+    } else {
+      void thread.runtime_mode;
     }
-    return session;
+    optionalTrimmed(options.active_turn_id, "active_turn_id");
+    if (options.last_error !== undefined) {
+      optionalTrimmed(options.last_error, "last_error");
+    }
+    this.sdk.unsupported_mutation("thread.session.set");
   }
 
   async stop(): Promise<void> {
-    const thread = this.sdk._require_thread(this.thread_id);
-    const created_at = utcNow();
-    this.sdk.transaction((db) => {
-      const event = this.sdk.append_event(db, {
-        aggregate_kind: "thread",
-        aggregate_id: thread.id,
-        event_type: "thread.session-stop-requested",
-        command_id: newId(),
-        occurred_at: created_at,
-        payload: { threadId: thread.id, createdAt: created_at },
-      });
-      this.sdk.touch_projection_state(db, event.sequence, event.occurred_at);
-    });
+    this.sdk._require_thread(this.thread_id);
+    this.sdk.unsupported_mutation("thread.session.stop");
   }
 }
 
@@ -2772,69 +1860,13 @@ export class ThreadProposedPlansManager {
     plan_markdown: string,
     options: { plan_id?: string; turn_id?: string; implemented_at?: string; implementation_thread_id?: string } = {},
   ): Promise<ProposedPlan> {
-    const thread = this.sdk._require_thread(this.thread_id);
-    const normalized_plan_id = optionalTrimmed(options.plan_id, "plan_id") ?? newId();
-    const normalized_turn_id = optionalTrimmed(options.turn_id, "turn_id");
-    const normalized_markdown = trimmed(plan_markdown, "plan_markdown");
-    const normalized_implemented_at = optionalTrimmed(options.implemented_at, "implemented_at");
-    const normalized_implementation_thread_id = optionalTrimmed(options.implementation_thread_id, "implementation_thread_id");
-    const now = utcNow();
-    this.sdk.transaction((db) => {
-      const existing = db.prepare("SELECT * FROM projection_thread_proposed_plans WHERE plan_id = ?").get(normalized_plan_id) as Row | undefined;
-      const created_at = String(existing?.created_at ?? now);
-      const event = this.sdk.append_event(db, {
-        aggregate_kind: "thread",
-        aggregate_id: thread.id,
-        event_type: "thread.proposed-plan-upserted",
-        command_id: `server:${newId()}`,
-        occurred_at: now,
-        payload: {
-          threadId: thread.id,
-          proposedPlan: {
-            id: normalized_plan_id,
-            turnId: normalized_turn_id ?? null,
-            planMarkdown: normalized_markdown,
-            implementedAt: normalized_implemented_at ?? null,
-            implementationThreadId: normalized_implementation_thread_id ?? null,
-            createdAt: created_at,
-            updatedAt: now,
-          },
-        },
-      });
-      db.prepare(`
-        INSERT INTO projection_thread_proposed_plans (
-          plan_id, thread_id, turn_id, plan_markdown, implemented_at, implementation_thread_id, created_at, updated_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(plan_id)
-        DO UPDATE SET
-          thread_id = excluded.thread_id,
-          turn_id = excluded.turn_id,
-          plan_markdown = excluded.plan_markdown,
-          implemented_at = excluded.implemented_at,
-          implementation_thread_id = excluded.implementation_thread_id,
-          created_at = projection_thread_proposed_plans.created_at,
-          updated_at = excluded.updated_at
-      `).run(
-        normalized_plan_id,
-        thread.id,
-        normalized_turn_id ?? null,
-        normalized_markdown,
-        normalized_implemented_at ?? null,
-        normalized_implementation_thread_id ?? null,
-        created_at,
-        now,
-      );
-      db.prepare(`UPDATE projection_threads SET updated_at = ? WHERE thread_id = ?`).run(now, thread.id);
-      this.sdk.touch_projection_state(db, event.sequence, event.occurred_at);
-    });
-    const db = this.sdk.connect();
-    try {
-      const row = db.prepare("SELECT * FROM projection_thread_proposed_plans WHERE plan_id = ?").get(normalized_plan_id) as Row;
-      return this.sdk.plan_from_row(row);
-    } finally {
-      db.close();
-    }
+    this.sdk._require_thread(this.thread_id);
+    optionalTrimmed(options.plan_id, "plan_id");
+    optionalTrimmed(options.turn_id, "turn_id");
+    trimmed(plan_markdown, "plan_markdown");
+    optionalTrimmed(options.implemented_at, "implemented_at");
+    optionalTrimmed(options.implementation_thread_id, "implementation_thread_id");
+    this.sdk.unsupported_mutation("thread.proposed_plans.upsert");
   }
 }
 
@@ -2850,80 +1882,19 @@ export class ThreadApprovalsManager {
   }
 
   async respond(request_id: string, decision: string): Promise<PendingApproval> {
-    const thread = this.sdk._require_thread(this.thread_id);
-    const normalized_request_id = trimmed(request_id, "request_id");
-    const normalized_decision = validateEnum(decision, "decision", APPROVAL_DECISIONS);
-    const created_at = utcNow();
-    this.sdk.transaction((db) => {
-      const existing = db.prepare("SELECT * FROM projection_pending_approvals WHERE request_id = ?").get(normalized_request_id) as Row | undefined;
-      const event = this.sdk.append_event(db, {
-        aggregate_kind: "thread",
-        aggregate_id: thread.id,
-        event_type: "thread.approval-response-requested",
-        command_id: newId(),
-        occurred_at: created_at,
-        payload: {
-          threadId: thread.id,
-          requestId: normalized_request_id,
-          decision: normalized_decision,
-          createdAt: created_at,
-        },
-      });
-      db.prepare(`
-        INSERT INTO projection_pending_approvals (
-          request_id, thread_id, turn_id, status, decision, created_at, resolved_at
-        )
-        VALUES (?, ?, ?, 'resolved', ?, ?, ?)
-        ON CONFLICT(request_id)
-        DO UPDATE SET
-          thread_id = excluded.thread_id,
-          turn_id = COALESCE(projection_pending_approvals.turn_id, excluded.turn_id),
-          status = excluded.status,
-          decision = excluded.decision,
-          created_at = projection_pending_approvals.created_at,
-          resolved_at = excluded.resolved_at
-      `).run(
-        normalized_request_id,
-        existing ? String(existing.thread_id ?? thread.id) : thread.id,
-        existing?.turn_id !== undefined && existing?.turn_id !== null ? String(existing.turn_id) : null,
-        normalized_decision,
-        existing ? String(existing.created_at ?? created_at) : created_at,
-        created_at,
-      );
-      this.sdk.touch_projection_state(db, event.sequence, event.occurred_at);
-    });
-    const db = this.sdk.connect();
-    try {
-      const row = db.prepare("SELECT * FROM projection_pending_approvals WHERE request_id = ?").get(normalized_request_id) as Row;
-      return this.sdk.approval_from_row(row);
-    } finally {
-      db.close();
-    }
+    this.sdk._require_thread(this.thread_id);
+    trimmed(request_id, "request_id");
+    validateEnum(decision, "decision", APPROVAL_DECISIONS);
+    this.sdk.unsupported_mutation("thread.approvals.respond");
   }
 
   async respond_to_user_input(request_id: string, answers: JsonMap): Promise<void> {
-    const thread = this.sdk._require_thread(this.thread_id);
-    const normalized_request_id = trimmed(request_id, "request_id");
+    this.sdk._require_thread(this.thread_id);
+    trimmed(request_id, "request_id");
     if (typeof answers !== "object" || answers === null || Array.isArray(answers)) {
       throw new TypeError("answers must be a dictionary");
     }
-    const created_at = utcNow();
-    this.sdk.transaction((db) => {
-      const event = this.sdk.append_event(db, {
-        aggregate_kind: "thread",
-        aggregate_id: thread.id,
-        event_type: "thread.user-input-response-requested",
-        command_id: newId(),
-        occurred_at: created_at,
-        payload: {
-          threadId: thread.id,
-          requestId: normalized_request_id,
-          answers,
-          createdAt: created_at,
-        },
-      });
-      this.sdk.touch_projection_state(db, event.sequence, event.occurred_at);
-    });
+    this.sdk.unsupported_mutation("thread.approvals.respond_to_user_input");
   }
 }
 
@@ -2938,64 +1909,9 @@ export class ThreadTurnsManager {
   }
 
   async interrupt(options: { turn_id?: string } = {}): Promise<Turn> {
-    const thread = this.sdk._require_thread(this.thread_id);
-    const normalized_turn_id = optionalTrimmed(options.turn_id, "turn_id");
-    const created_at = utcNow();
-    this.sdk.transaction((db) => {
-      const event = this.sdk.append_event(db, {
-        aggregate_kind: "thread",
-        aggregate_id: thread.id,
-        event_type: "thread.turn-interrupt-requested",
-        command_id: newId(),
-        occurred_at: created_at,
-        payload: {
-          threadId: thread.id,
-          ...(normalized_turn_id ? { turnId: normalized_turn_id } : {}),
-          createdAt: created_at,
-        },
-      });
-      if (normalized_turn_id) {
-        const existing = db.prepare("SELECT * FROM projection_turns WHERE thread_id = ? AND turn_id = ?").get(thread.id, normalized_turn_id) as Row | undefined;
-        if (!existing) {
-          db.prepare(`
-            INSERT INTO projection_turns (
-              thread_id, turn_id, pending_message_id, source_proposed_plan_thread_id, source_proposed_plan_id,
-              assistant_message_id, state, requested_at, started_at, completed_at, checkpoint_turn_count,
-              checkpoint_ref, checkpoint_status, checkpoint_files_json
-            )
-            VALUES (?, ?, NULL, NULL, NULL, NULL, 'interrupted', ?, ?, ?, NULL, NULL, NULL, '[]')
-          `).run(thread.id, normalized_turn_id, created_at, created_at, created_at);
-        } else {
-          db.prepare(`
-            UPDATE projection_turns
-            SET state = 'interrupted',
-                started_at = COALESCE(started_at, ?),
-                requested_at = COALESCE(requested_at, ?),
-                completed_at = COALESCE(completed_at, ?)
-            WHERE thread_id = ? AND turn_id = ?
-          `).run(created_at, created_at, created_at, thread.id, normalized_turn_id);
-          db.prepare(`UPDATE projection_threads SET latest_turn_id = ?, updated_at = ? WHERE thread_id = ?`).run(
-            normalized_turn_id,
-            created_at,
-            thread.id,
-          );
-        }
-      }
-      this.sdk.touch_projection_state(db, event.sequence, event.occurred_at);
-    });
-    if (!normalized_turn_id) {
-      const turns = await this.list();
-      if (turns.length === 0) {
-        throw new Error("interrupt recorded but no turns exist on thread");
-      }
-      return turns.at(-1) as Turn;
-    }
-    const turns = await this.list();
-    const turn = turns.find((entry) => entry.turn_id === normalized_turn_id);
-    if (!turn) {
-      throw new Error("interrupt recorded but target turn is missing");
-    }
-    return turn;
+    this.sdk._require_thread(this.thread_id);
+    optionalTrimmed(options.turn_id, "turn_id");
+    this.sdk.unsupported_mutation("thread.turns.interrupt");
   }
 
   async complete_diff(options: {
@@ -3007,16 +1923,16 @@ export class ThreadTurnsManager {
     assistant_message_id?: string;
     completed_at?: string;
   }): Promise<Turn> {
-    const thread = this.sdk._require_thread(this.thread_id);
-    const normalized_turn_id = trimmed(options.turn_id, "turn_id");
+    this.sdk._require_thread(this.thread_id);
+    trimmed(options.turn_id, "turn_id");
     if (!Number.isInteger(options.checkpoint_turn_count) || options.checkpoint_turn_count < 0) {
       throw new Error("checkpoint_turn_count must be a non-negative integer");
     }
-    const normalized_checkpoint_ref = trimmed(options.checkpoint_ref, "checkpoint_ref");
-    const normalized_status = validateEnum(options.status, "status", new Set(["ready", "missing", "error"]));
-    const normalized_assistant_message_id = optionalTrimmed(options.assistant_message_id, "assistant_message_id");
-    const normalized_completed_at = optionalTrimmed(options.completed_at, "completed_at") ?? utcNow();
-    const normalized_files = (options.files ?? []).map((item, index) => {
+    trimmed(options.checkpoint_ref, "checkpoint_ref");
+    validateEnum(options.status, "status", new Set(["ready", "missing", "error"]));
+    optionalTrimmed(options.assistant_message_id, "assistant_message_id");
+    optionalTrimmed(options.completed_at, "completed_at");
+    (options.files ?? []).map((item, index) => {
       if (typeof item !== "object" || item === null || Array.isArray(item)) {
         throw new TypeError(`files[${index}] must be a dictionary`);
       }
@@ -3035,86 +1951,7 @@ export class ThreadTurnsManager {
         deletions: Number(deletions),
       };
     });
-    this.sdk.transaction((db) => {
-      const event = this.sdk.append_event(db, {
-        aggregate_kind: "thread",
-        aggregate_id: thread.id,
-        event_type: "thread.turn-diff-completed",
-        command_id: `server:${newId()}`,
-        occurred_at: normalized_completed_at,
-        payload: {
-          threadId: thread.id,
-          turnId: normalized_turn_id,
-          checkpointTurnCount: options.checkpoint_turn_count,
-          checkpointRef: normalized_checkpoint_ref,
-          status: normalized_status,
-          files: normalized_files,
-          assistantMessageId: normalized_assistant_message_id ?? null,
-          completedAt: normalized_completed_at,
-        },
-      });
-      db.prepare(`
-        UPDATE projection_turns
-        SET checkpoint_turn_count = NULL, checkpoint_ref = NULL, checkpoint_status = NULL, checkpoint_files_json = '[]'
-        WHERE thread_id = ? AND checkpoint_turn_count = ? AND (turn_id IS NULL OR turn_id <> ?)
-      `).run(thread.id, options.checkpoint_turn_count, normalized_turn_id);
-      const existing = db.prepare("SELECT * FROM projection_turns WHERE thread_id = ? AND turn_id = ?").get(thread.id, normalized_turn_id) as Row | undefined;
-      const next_state = normalized_status === "error" ? "error" : "completed";
-      if (!existing) {
-        db.prepare(`
-          INSERT INTO projection_turns (
-            thread_id, turn_id, pending_message_id, source_proposed_plan_thread_id, source_proposed_plan_id,
-            assistant_message_id, state, requested_at, started_at, completed_at, checkpoint_turn_count,
-            checkpoint_ref, checkpoint_status, checkpoint_files_json
-          )
-          VALUES (?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          thread.id,
-          normalized_turn_id,
-          normalized_assistant_message_id ?? null,
-          next_state,
-          normalized_completed_at,
-          normalized_completed_at,
-          normalized_completed_at,
-          options.checkpoint_turn_count,
-          normalized_checkpoint_ref,
-          normalized_status,
-          JSON.stringify(normalized_files),
-        );
-      } else {
-        db.prepare(`
-          UPDATE projection_turns
-          SET assistant_message_id = ?, state = ?, started_at = COALESCE(started_at, ?),
-              requested_at = COALESCE(requested_at, ?), completed_at = ?, checkpoint_turn_count = ?,
-              checkpoint_ref = ?, checkpoint_status = ?, checkpoint_files_json = ?
-          WHERE thread_id = ? AND turn_id = ?
-        `).run(
-          normalized_assistant_message_id ?? null,
-          next_state,
-          normalized_completed_at,
-          normalized_completed_at,
-          normalized_completed_at,
-          options.checkpoint_turn_count,
-          normalized_checkpoint_ref,
-          normalized_status,
-          JSON.stringify(normalized_files),
-          thread.id,
-          normalized_turn_id,
-        );
-      }
-      db.prepare(`UPDATE projection_threads SET latest_turn_id = ?, updated_at = ? WHERE thread_id = ?`).run(
-        normalized_turn_id,
-        normalized_completed_at,
-        thread.id,
-      );
-      this.sdk.touch_projection_state(db, event.sequence, event.occurred_at);
-    });
-    const turns = await this.list();
-    const turn = turns.find((entry) => entry.turn_id === normalized_turn_id);
-    if (!turn) {
-      throw new Error("turn diff completion recorded but turn is missing");
-    }
-    return turn;
+    this.sdk.unsupported_mutation("thread.turns.complete_diff");
   }
 }
 
@@ -3132,94 +1969,9 @@ export class ThreadCheckpointsManager {
     if (!Number.isInteger(turn_count) || turn_count < 0) {
       throw new Error("turn_count must be a non-negative integer");
     }
-    const thread = this.sdk._require_thread(this.thread_id);
-    const created_at = utcNow();
-    this.sdk.transaction((db) => {
-      const request_event = this.sdk.append_event(db, {
-        aggregate_kind: "thread",
-        aggregate_id: thread.id,
-        event_type: "thread.checkpoint-revert-requested",
-        command_id: newId(),
-        occurred_at: created_at,
-        payload: { threadId: thread.id, turnCount: turn_count, createdAt: created_at },
-      });
-      const reverted_event = this.sdk.append_event(db, {
-        aggregate_kind: "thread",
-        aggregate_id: thread.id,
-        event_type: "thread.reverted",
-        command_id: `server:${newId()}`,
-        occurred_at: created_at,
-        payload: { threadId: thread.id, turnCount: turn_count },
-      });
-      const existing_turns = db.prepare("SELECT * FROM projection_turns WHERE thread_id = ?").all(thread.id) as Row[];
-      const kept = existing_turns.filter((row) => row.turn_id !== null && row.checkpoint_turn_count !== null && Number(row.checkpoint_turn_count) <= turn_count);
-      const retained_turn_ids = new Set(kept.map((row) => String(row.turn_id)));
-      db.prepare("DELETE FROM projection_turns WHERE thread_id = ?").run(thread.id);
-      for (const row of kept) {
-        db.prepare(`
-          INSERT INTO projection_turns (
-            thread_id, turn_id, pending_message_id, source_proposed_plan_thread_id, source_proposed_plan_id,
-            assistant_message_id, state, requested_at, started_at, completed_at, checkpoint_turn_count,
-            checkpoint_ref, checkpoint_status, checkpoint_files_json
-          )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          String(row.thread_id),
-          row.turn_id === null ? null : String(row.turn_id),
-          row.pending_message_id === null ? null : String(row.pending_message_id),
-          row.source_proposed_plan_thread_id === null ? null : String(row.source_proposed_plan_thread_id),
-          row.source_proposed_plan_id === null ? null : String(row.source_proposed_plan_id),
-          row.assistant_message_id === null ? null : String(row.assistant_message_id),
-          String(row.state),
-          String(row.requested_at),
-          row.started_at === null ? null : String(row.started_at),
-          row.completed_at === null ? null : String(row.completed_at),
-          row.checkpoint_turn_count === null ? null : Number(row.checkpoint_turn_count),
-          row.checkpoint_ref === null ? null : String(row.checkpoint_ref),
-          row.checkpoint_status === null ? null : String(row.checkpoint_status),
-          String(row.checkpoint_files_json),
-        );
-      }
-      if (retained_turn_ids.size > 0) {
-        const placeholders = [...retained_turn_ids].map(() => "?").join(", ");
-        db.prepare(`
-          DELETE FROM projection_thread_messages
-          WHERE thread_id = ? AND role != 'system' AND turn_id IS NOT NULL AND turn_id NOT IN (${placeholders})
-        `).run(thread.id, ...retained_turn_ids);
-        db.prepare(`
-          DELETE FROM projection_thread_activities
-          WHERE thread_id = ? AND turn_id IS NOT NULL AND turn_id NOT IN (${placeholders})
-        `).run(thread.id, ...retained_turn_ids);
-        db.prepare(`
-          DELETE FROM projection_thread_proposed_plans
-          WHERE thread_id = ? AND turn_id IS NOT NULL AND turn_id NOT IN (${placeholders})
-        `).run(thread.id, ...retained_turn_ids);
-      } else {
-        db.prepare(`
-          DELETE FROM projection_thread_messages WHERE thread_id = ? AND role != 'system' AND turn_id IS NOT NULL
-        `).run(thread.id);
-        db.prepare(`
-          DELETE FROM projection_thread_activities WHERE thread_id = ? AND turn_id IS NOT NULL
-        `).run(thread.id);
-        db.prepare(`
-          DELETE FROM projection_thread_proposed_plans WHERE thread_id = ? AND turn_id IS NOT NULL
-        `).run(thread.id);
-      }
-      const latest_turn_id = kept.length > 0 ? String(kept.at(-1)?.turn_id ?? "") : null;
-      db.prepare(`UPDATE projection_threads SET latest_turn_id = ?, updated_at = ? WHERE thread_id = ?`).run(
-        latest_turn_id,
-        created_at,
-        thread.id,
-      );
-      this.sdk.touch_projection_state(db, reverted_event.sequence, request_event.occurred_at);
-    });
-    return this.sdk._require_thread(thread.id);
+    this.sdk._require_thread(this.thread_id);
+    this.sdk.unsupported_mutation("thread.checkpoints.revert");
   }
 }
 
 export const T3 = T3Code;
-
-export function create_temp_sdk(server_url?: string): T3Code {
-  const dir = mkdtempSync(join(tmpdir(), "t3-code-cli-"));
-  return new T3Code(join(dir, "state.sqlite"), server_url ? { server_url } : {});
-}
