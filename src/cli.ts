@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { T3Code } from "./sdk.ts";
+import { readNearestSkillText, T3Code } from "./sdk.ts";
 
 function parseArgs(argv: string[]): { positionals: string[]; flags: Record<string, string | boolean> } {
   const positionals: string[] = [];
@@ -40,6 +40,16 @@ function readStringFlag(flags: Record<string, string | boolean>, name: string, r
 function readJsonFlag(flags: Record<string, string | boolean>, name: string): unknown {
   const value = readStringFlag(flags, name);
   return value ? JSON.parse(value) : undefined;
+}
+
+export function formatCliResult(result: unknown): string | undefined {
+  if (result === undefined) {
+    return undefined;
+  }
+  if (typeof result === "string") {
+    return result;
+  }
+  return `${JSON.stringify(result, null, 2)}\n`;
 }
 
 export async function runCli(argv: string[]): Promise<unknown> {
@@ -111,6 +121,9 @@ export async function runCli(argv: string[]): Promise<unknown> {
       },
     );
   }
+  if (resource === "skill" && action === "get") {
+    return readNearestSkillText(readStringFlag(flags, "cwd") ?? process.cwd());
+  }
   if (resource === "thread" && action === "run") {
     return sdk.threads.open(readStringFlag(flags, "thread-id", true) as string).run(
       readStringFlag(flags, "text", true) as string,
@@ -128,15 +141,16 @@ export async function runCli(argv: string[]): Promise<unknown> {
   }
 
   throw new Error(
-    "Unknown command. Supported commands: `project list|get|create`, `thread list|get|create|run`, `message send`.",
+    "Unknown command. Supported commands: `project list|get|create`, `thread list|get|create|run`, `message send`, `skill get`.",
   );
 }
 
 if (import.meta.main) {
   runCli(process.argv.slice(2))
     .then((result) => {
-      if (result !== undefined) {
-        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      const output = formatCliResult(result);
+      if (output !== undefined) {
+        process.stdout.write(output);
       }
     })
     .catch((error) => {

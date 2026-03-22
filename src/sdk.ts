@@ -10,6 +10,7 @@ export const DEFAULT_RUNTIME_MODE = "full-access";
 export const DEFAULT_INTERACTION_MODE = "default";
 export const DEFAULT_PROVIDER = "codex";
 export const DEFAULT_ASSISTANT_DELIVERY_MODE = "buffered";
+export const DEFAULT_SERVER_LOG_PATH = join(homedir(), ".t3", "userdata", "logs", "desktop-main.log");
 
 const MAX_SEARCH_LIMIT = 200;
 const MAX_QUERY_LENGTH = 256;
@@ -112,6 +113,39 @@ function relativePath(root: string, input: string): string {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+}
+
+export function findDefaultServerUrl(log_path = DEFAULT_SERVER_LOG_PATH): string | undefined {
+  if (!existsSync(log_path)) {
+    return undefined;
+  }
+  const contents = readFileSync(log_path, "utf8");
+  const matches = [...contents.matchAll(/bootstrap resolved websocket url=(ws:\/\/[^\s]+|wss:\/\/[^\s]+)/g)];
+  const last = matches.at(-1)?.[1];
+  return typeof last === "string" ? last : undefined;
+}
+
+export function findNearestSkillPath(start_dir = process.cwd()): string | undefined {
+  let current = resolve(start_dir);
+  while (true) {
+    const candidate = join(current, "SKILL.md");
+    if (existsSync(candidate) && statSync(candidate).isFile()) {
+      return candidate;
+    }
+    const parent = dirname(current);
+    if (parent === current) {
+      return undefined;
+    }
+    current = parent;
+  }
+}
+
+export function readNearestSkillText(start_dir = process.cwd()): string {
+  const skillPath = findNearestSkillPath(start_dir);
+  if (!skillPath) {
+    throw new Error(`Could not find SKILL.md from ${resolve(start_dir)}`);
+  }
+  return readFileSync(skillPath, "utf8");
 }
 
 export interface ProjectScript {
@@ -785,11 +819,15 @@ export class T3Code {
       server_token?: string;
       server_timeout?: number;
       prefer_server?: boolean;
+      discover_server?: boolean;
     } = {},
   ) {
-    this.prefer_server = options.prefer_server ?? (options.server_url !== undefined);
+    const resolved_server_url =
+      options.server_url ??
+      (options.discover_server === false ? undefined : (process.env.T3_CODE_SERVER_URL ?? findDefaultServerUrl()));
+    this.prefer_server = options.prefer_server ?? (resolved_server_url !== undefined);
     this.assert_schema();
-    this.server = new T3ServerClient(options.server_url, options.server_token, options.server_timeout ?? 60_000);
+    this.server = new T3ServerClient(resolved_server_url, options.server_token, options.server_timeout ?? 60_000);
     this.projects = new ProjectsManager(this);
     this.threads = new ThreadsManager(this);
   }

@@ -1,11 +1,11 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer, type WebSocket } from "ws";
 
-import { T3Code } from "../src/sdk.ts";
+import { findDefaultServerUrl, T3Code } from "../src/sdk.ts";
 
 const SCHEMA_SQL = `
   CREATE TABLE orchestration_events (
@@ -268,7 +268,7 @@ describe("T3Code TypeScript SDK", () => {
     insertMessage(db_path, { id: "message-1", thread_id: "thread-1", role: "user", text: "Build a changelog" });
     insertMessage(db_path, { id: "message-2", thread_id: "thread-1", role: "assistant", text: "Created the changelog draft.", turn_id: "turn-1" });
 
-    const sdk = new T3Code(db_path);
+    const sdk = new T3Code(db_path, { discover_server: false });
     const project = await sdk.projects.get("project-1");
     const byWorkspace = await sdk.projects.get_by_workspace_root(workspace);
     const reused = await sdk.projects.get_or_create({ workspace_root: workspace });
@@ -286,7 +286,7 @@ describe("T3Code TypeScript SDK", () => {
     const { db_path, workspace } = makeDb();
     insertProject(db_path, { id: "project-1", title: "Primary Project", workspace_root: workspace });
 
-    const sdk = new T3Code(db_path);
+    const sdk = new T3Code(db_path, { discover_server: false });
     const initial = await sdk.projects.open("project-1").files.search_entries("main.py");
     const writeResult = await sdk.projects.open("project-1").files.write_file("src/main.py", "print('hello')\n");
     const afterWrite = await sdk.projects.open("project-1").files.search_entries("main.py");
@@ -301,7 +301,7 @@ describe("T3Code TypeScript SDK", () => {
     insertProject(db_path, { id: "project-1", title: "Primary Project", workspace_root: workspace });
     insertThread(db_path, { id: "thread-1", project_id: "project-1", title: "Validation" });
 
-    const sdk = new T3Code(db_path);
+    const sdk = new T3Code(db_path, { discover_server: false });
 
     await expect(sdk.projects.open("project-1").files.write_file("../outside.py", "bad")).rejects.toThrow(
       /relative_path must stay inside the project workspace/,
@@ -341,6 +341,55 @@ describe("T3Code TypeScript SDK", () => {
     expect(project.title).toBe("Live Project");
     expect(server.commands[0]?.type).toBe("project.create");
     await server.close();
+  });
+
+  it("discovers the default local server url from the desktop log", () => {
+    const root = join(tmpdir(), `t3-code-cli-log-${Math.random().toString(36).slice(2)}`);
+    const log_path = join(root, "desktop-main.log");
+    tempRoots.push(root);
+    mkdirSync(root, { recursive: true });
+    writeFileSync(
+      log_path,
+      [
+        "[2026-03-22T06:53:40.108Z] [desktop run=1] bootstrap resolved websocket url=ws://127.0.0.1:1111/?token=old",
+        "[2026-03-22T06:54:40.108Z] [desktop run=2] bootstrap resolved websocket url=ws://127.0.0.1:2222/?token=new",
+      ].join("\n"),
+      "utf8",
+    );
+
+    expect(findDefaultServerUrl(log_path)).toBe("ws://127.0.0.1:2222/?token=new");
+  });
+
+  it("uses the discovered local server url when no explicit server_url is provided", async () => {
+    const { db_path, workspace } = makeDb();
+    const server = new FakeWsServer({ result: { sequence: 42 } }, (command) => {
+      if (command.type === "project.create") {
+        insertProject(db_path, {
+          id: String(command.projectId),
+          title: String(command.title),
+          workspace_root: String(command.workspaceRoot),
+          default_model: typeof command.defaultModel === "string" ? String(command.defaultModel) : undefined,
+        });
+      }
+    });
+    const port = await server.portPromise;
+    vi.stubEnv("T3_CODE_SERVER_URL", `ws://127.0.0.1:${port}`);
+
+    try {
+      const sdk = new T3Code(db_path);
+      const project = await sdk.projects.create({
+        workspace_root: workspace,
+        title: "Discovered Server Project",
+        create_initial_thread: false,
+        timeout: 50,
+      });
+
+      expect(project.title).toBe("Discovered Server Project");
+      expect(server.commands[0]?.type).toBe("project.create");
+    } finally {
+      vi.unstubAllEnvs();
+      await server.close();
+    }
   });
 
   it("dispatches thread.create and thread.turn.start to the websocket server", async () => {
@@ -406,5 +455,17 @@ describe("T3Code TypeScript SDK", () => {
     const sdk = new T3Code(db_path, { server_url: "ws://127.0.0.1:9999" });
 
     expect(sdk.prefer_server).toBe(true);
+  });
+
+  it("enables prefer_server by default when a local server url is discovered", () => {
+    const { db_path } = makeDb();
+    vi.stubEnv("T3_CODE_SERVER_URL", "ws://127.0.0.1:9999");
+
+    try {
+      const sdk = new T3Code(db_path);
+      expect(sdk.prefer_server).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
