@@ -1,6 +1,86 @@
 #!/usr/bin/env node
 
-import { readNearestSkillText, T3Code } from "./sdk.ts";
+import { installClaudeSkill, readNearestSkillText } from "./skill.ts";
+
+interface CommandHelp {
+  usage: string;
+  description: string;
+  options?: string[];
+}
+
+const ROOT_HELP = [
+  "Usage: t3-code-cli <resource> <action> [flags]",
+  "",
+  "Commands:",
+  "  project list",
+  "  project get",
+  "  project create",
+  "  thread list",
+  "  thread get",
+  "  thread create",
+  "  thread run",
+  "  message send",
+  "  skill get",
+  "  skill install",
+  "",
+  "Run `t3-code-cli <resource> <action> --help` for command-specific help.",
+].join("\n");
+
+const COMMAND_HELP: Record<string, CommandHelp> = {
+  "project list": {
+    usage: "Usage: t3-code-cli project list [--db <path>] [--server-url <url>] [--server-token <token>] [--prefer-server]",
+    description: "List projects.",
+  },
+  "project get": {
+    usage:
+      "Usage: t3-code-cli project get --project-id <id> [--include-deleted] [--db <path>] [--server-url <url>] [--server-token <token>] [--prefer-server]",
+    description: "Fetch a project by id.",
+    options: ["  --project-id <id>  Required."],
+  },
+  "project create": {
+    usage:
+      "Usage: t3-code-cli project create --workspace-root <path> [--title <text>] [--default-model <model>] [--scripts <json>] [--no-initial-thread] [--initial-thread-title <text>] [--initial-thread-model <model>] [--ensure-workspace-exists] [--live] [--local-only] [--timeout <ms>] [--db <path>] [--server-url <url>] [--server-token <token>] [--prefer-server]",
+    description: "Create a project.",
+    options: ["  --workspace-root <path>  Required."],
+  },
+  "thread list": {
+    usage:
+      "Usage: t3-code-cli thread list [--project-id <id>] [--include-deleted] [--db <path>] [--server-url <url>] [--server-token <token>] [--prefer-server]",
+    description: "List threads.",
+  },
+  "thread get": {
+    usage:
+      "Usage: t3-code-cli thread get --thread-id <id> [--include-deleted] [--db <path>] [--server-url <url>] [--server-token <token>] [--prefer-server]",
+    description: "Fetch a thread by id.",
+    options: ["  --thread-id <id>  Required."],
+  },
+  "thread create": {
+    usage:
+      "Usage: t3-code-cli thread create --project-id <id> [--title <text>] [--model <model>] [--runtime-mode <mode>] [--interaction-mode <mode>] [--branch <name>] [--worktree-path <path>] [--live] [--local-only] [--timeout <ms>] [--db <path>] [--server-url <url>] [--server-token <token>] [--prefer-server]",
+    description: "Create a thread in a project.",
+    options: ["  --project-id <id>  Required."],
+  },
+  "thread run": {
+    usage:
+      "Usage: t3-code-cli thread run --thread-id <id> --text <text> [--message-id <id>] [--attachments <json>] [--provider <name>] [--model <name>] [--model-options <json>] [--provider-options <json>] [--assistant-delivery-mode <mode>] [--timeout <ms>] [--db <path>] [--server-url <url>] [--server-token <token>] [--prefer-server]",
+    description: "Send a prompt and immediately run the thread.",
+    options: ["  --thread-id <id>  Required.", "  --text <text>      Required."],
+  },
+  "message send": {
+    usage:
+      "Usage: t3-code-cli message send --thread-id <id> --text <text> [--run] [--message-id <id>] [--attachments <json>] [--provider <name>] [--model <name>] [--model-options <json>] [--provider-options <json>] [--assistant-delivery-mode <mode>] [--db <path>] [--server-url <url>] [--server-token <token>] [--prefer-server]",
+    description: "Send a message to a thread.",
+    options: ["  --thread-id <id>  Required.", "  --text <text>      Required."],
+  },
+  "skill get": {
+    usage: "Usage: t3-code-cli skill get [--cwd <path>]",
+    description: "Read the nearest SKILL.md.",
+  },
+  "skill install": {
+    usage: "Usage: t3-code-cli skill install [--scope <user|project>] [--cwd <path>] [--source <path>] [--force]",
+    description: "Install a Claude skill.",
+  },
+};
 
 function parseArgs(argv: string[]): { positionals: string[]; flags: Record<string, string | boolean> } {
   const positionals: string[] = [];
@@ -42,6 +122,23 @@ function readJsonFlag(flags: Record<string, string | boolean>, name: string): un
   return value ? JSON.parse(value) : undefined;
 }
 
+function renderHelp(resource?: string, action?: string): string {
+  if (!resource || !action) {
+    return ROOT_HELP;
+  }
+
+  const command = COMMAND_HELP[`${resource} ${action}`];
+  if (!command) {
+    return ROOT_HELP;
+  }
+
+  const lines = [command.usage, "", command.description];
+  if (command.options && command.options.length > 0) {
+    lines.push("", "Options:", ...command.options);
+  }
+  return lines.join("\n");
+}
+
 export function formatCliResult(result: unknown): string | undefined {
   if (result === undefined) {
     return undefined;
@@ -52,24 +149,60 @@ export function formatCliResult(result: unknown): string | undefined {
   return `${JSON.stringify(result, null, 2)}\n`;
 }
 
-export async function runCli(argv: string[]): Promise<unknown> {
-  const { positionals, flags } = parseArgs(argv);
-  const [resource, action] = positionals;
-  const sdk = new T3Code(readStringFlag(flags, "db") ?? undefined, {
+async function loadT3Code() {
+  try {
+    return (await import("./sdk.ts")).T3Code;
+  } catch (error) {
+    if ("Bun" in globalThis && error instanceof Error && error.message.includes("node:sqlite")) {
+      throw new Error(
+        "Bun cannot run database-backed source commands because it does not support `node:sqlite`. Use `bun run dev -- ...` for the source CLI, or build first and run `node dist/cli.mjs ...`.",
+      );
+    }
+    throw error;
+  }
+}
+
+async function createSdk(flags: Record<string, string | boolean>) {
+  const T3Code = await loadT3Code();
+  return new T3Code(readStringFlag(flags, "db") ?? undefined, {
     server_url: readStringFlag(flags, "server-url"),
     server_token: readStringFlag(flags, "server-token"),
     prefer_server: flags["prefer-server"] === true ? true : undefined,
   });
+}
+
+function assertSupportedSourceRuntime(): void {
+  if ("Bun" in globalThis) {
+    throw new Error(
+      "Bun cannot run database-backed source commands because it does not support `node:sqlite`. Use `bun run dev -- ...` for the source CLI, or build first and run `node dist/cli.mjs ...`.",
+    );
+  }
+}
+
+export async function runCli(argv: string[]): Promise<unknown> {
+  const { positionals, flags } = parseArgs(argv);
+  const [resource, action] = positionals;
+
+  if (flags.help === true) {
+    return renderHelp(resource, action);
+  }
+
+  if (resource === "project" || resource === "thread" || resource === "message") {
+    assertSupportedSourceRuntime();
+  }
 
   if (resource === "project" && action === "list") {
+    const sdk = await createSdk(flags);
     return sdk.projects.list();
   }
   if (resource === "project" && action === "get") {
+    const sdk = await createSdk(flags);
     return sdk.projects.get(readStringFlag(flags, "project-id", true) as string, {
       include_deleted: flags["include-deleted"] === true,
     });
   }
   if (resource === "project" && action === "create") {
+    const sdk = await createSdk(flags);
     return sdk.projects.create({
       workspace_root: readStringFlag(flags, "workspace-root", true) as string,
       title: readStringFlag(flags, "title"),
@@ -84,17 +217,20 @@ export async function runCli(argv: string[]): Promise<unknown> {
     });
   }
   if (resource === "thread" && action === "list") {
+    const sdk = await createSdk(flags);
     return sdk.threads.list({
       project_id: readStringFlag(flags, "project-id"),
       include_deleted: flags["include-deleted"] === true,
     });
   }
   if (resource === "thread" && action === "get") {
+    const sdk = await createSdk(flags);
     return sdk.threads.get(readStringFlag(flags, "thread-id", true) as string, {
       include_deleted: flags["include-deleted"] === true,
     });
   }
   if (resource === "thread" && action === "create") {
+    const sdk = await createSdk(flags);
     return sdk.projects.open(readStringFlag(flags, "project-id", true) as string).threads.create({
       title: readStringFlag(flags, "title"),
       model: readStringFlag(flags, "model"),
@@ -107,6 +243,7 @@ export async function runCli(argv: string[]): Promise<unknown> {
     });
   }
   if (resource === "message" && action === "send") {
+    const sdk = await createSdk(flags);
     return sdk.threads.open(readStringFlag(flags, "thread-id", true) as string).messages.send(
       readStringFlag(flags, "text", true) as string,
       {
@@ -124,7 +261,21 @@ export async function runCli(argv: string[]): Promise<unknown> {
   if (resource === "skill" && action === "get") {
     return readNearestSkillText(readStringFlag(flags, "cwd") ?? process.cwd());
   }
+  if (resource === "skill" && action === "install") {
+    const scopeFlag = readStringFlag(flags, "scope");
+    const scope = scopeFlag === undefined ? "user" : scopeFlag === "user" || scopeFlag === "project" ? scopeFlag : undefined;
+    if (!scope) {
+      throw new Error("Flag --scope must be either 'user' or 'project'");
+    }
+    return installClaudeSkill({
+      scope,
+      cwd: readStringFlag(flags, "cwd"),
+      source_path: readStringFlag(flags, "source"),
+      force: flags.force === true,
+    });
+  }
   if (resource === "thread" && action === "run") {
+    const sdk = await createSdk(flags);
     return sdk.threads.open(readStringFlag(flags, "thread-id", true) as string).run(
       readStringFlag(flags, "text", true) as string,
       {
@@ -141,7 +292,7 @@ export async function runCli(argv: string[]): Promise<unknown> {
   }
 
   throw new Error(
-    "Unknown command. Supported commands: `project list|get|create`, `thread list|get|create|run`, `message send`, `skill get`.",
+    "Unknown command. Supported commands: `project list|get|create`, `thread list|get|create|run`, `message send`, `skill get|install`.",
   );
 }
 

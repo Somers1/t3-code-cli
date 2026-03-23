@@ -125,29 +125,6 @@ export function findDefaultServerUrl(log_path = DEFAULT_SERVER_LOG_PATH): string
   return typeof last === "string" ? last : undefined;
 }
 
-export function findNearestSkillPath(start_dir = process.cwd()): string | undefined {
-  let current = resolve(start_dir);
-  while (true) {
-    const candidate = join(current, "SKILL.md");
-    if (existsSync(candidate) && statSync(candidate).isFile()) {
-      return candidate;
-    }
-    const parent = dirname(current);
-    if (parent === current) {
-      return undefined;
-    }
-    current = parent;
-  }
-}
-
-export function readNearestSkillText(start_dir = process.cwd()): string {
-  const skillPath = findNearestSkillPath(start_dir);
-  if (!skillPath) {
-    throw new Error(`Could not find SKILL.md from ${resolve(start_dir)}`);
-  }
-  return readFileSync(skillPath, "utf8");
-}
-
 export interface ProjectScript {
   id: string;
   name: string;

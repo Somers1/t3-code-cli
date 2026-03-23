@@ -21,6 +21,8 @@ The supported commands are:
 - `thread create`
 - `thread run`
 - `message send`
+- `skill get`
+- `skill install`
 
 If a requested task needs anything outside that list, say the CLI does not expose it directly.
 
@@ -251,6 +253,45 @@ t3-code-cli thread run \
   --server-url ws://127.0.0.1:3000 \
   --thread-id thread_123 \
   --text "Implement the requested change and update tests"
+```
+
+### `skill get`
+
+Use to read the nearest `SKILL.md` by walking upward from the current directory.
+
+Optional flags:
+
+- `--cwd PATH`
+
+Example:
+
+```bash
+t3-code-cli skill get
+t3-code-cli skill get --cwd ~/code/my-project/packages/api
+```
+
+### `skill install`
+
+Use to install the packaged `t3-code-cli` skill into Claude Code's skill directories.
+
+Optional flags:
+
+- `--scope user|project`
+- `--cwd PATH`
+- `--source PATH`
+- `--force`
+
+Notes:
+
+- User scope installs to `~/.claude/skills/t3-code-cli/SKILL.md`.
+- Project scope installs to `.claude/skills/t3-code-cli/SKILL.md` under the selected working directory.
+- `--force` overwrites an existing installed skill.
+
+Example:
+
+```bash
+t3-code-cli skill install
+t3-code-cli skill install --scope project --cwd ~/code/my-project
 ```
 
 ## JSON flag rules

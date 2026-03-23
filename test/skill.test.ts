@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { findNearestSkillPath, readNearestSkillText } from "../src/sdk.ts";
+import { findNearestSkillPath, installClaudeSkill, readNearestSkillText } from "../src/skill.ts";
 
 const tempRoots: string[] = [];
 
@@ -35,5 +35,55 @@ describe("skill file lookup", () => {
     const tree = makeSkillTree();
 
     expect(readNearestSkillText(tree.nested)).toBe(tree.contents);
+  });
+});
+
+describe("Claude skill installation", () => {
+  it("installs a bundled skill into the user Claude skills directory", () => {
+    const tree = makeSkillTree();
+
+    const result = installClaudeSkill({
+      scope: "user",
+      source_path: tree.skillPath,
+      user_home_dir: tree.root,
+    });
+
+    expect(result.scope).toBe("user");
+    expect(result.skill_name).toBe("t3-code-cli");
+    expect(result.installed_path).toBe(join(tree.root, ".claude", "skills", "t3-code-cli", "SKILL.md"));
+    expect(result.overwritten).toBe(false);
+    expect(readNearestSkillText(join(tree.root, ".claude", "skills", "t3-code-cli"))).toBe(tree.contents);
+  });
+
+  it("installs a bundled skill into a project Claude skills directory", () => {
+    const tree = makeSkillTree();
+
+    const result = installClaudeSkill({
+      scope: "project",
+      source_path: tree.skillPath,
+      cwd: tree.nested,
+    });
+
+    expect(result.scope).toBe("project");
+    expect(result.installed_path).toBe(join(tree.nested, ".claude", "skills", "t3-code-cli", "SKILL.md"));
+    expect(readNearestSkillText(join(tree.nested, ".claude", "skills", "t3-code-cli"))).toBe(tree.contents);
+  });
+
+  it("refuses to overwrite an existing Claude skill without force", () => {
+    const tree = makeSkillTree();
+
+    installClaudeSkill({
+      scope: "project",
+      source_path: tree.skillPath,
+      cwd: tree.nested,
+    });
+
+    expect(() =>
+      installClaudeSkill({
+        scope: "project",
+        source_path: tree.skillPath,
+        cwd: tree.nested,
+      }),
+    ).toThrow(/already exists/);
   });
 });
