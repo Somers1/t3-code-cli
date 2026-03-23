@@ -28,3 +28,5 @@ For the built CLI, run:
 bun run build
 node dist/cli.mjs --help
 ```
+
+Live mutation commands such as `project create`, `thread create`, `thread run`, and `message send` auto-discover the active T3 websocket server URL from local T3 state by default. Pass `--server-url` only when you need to override that default target.

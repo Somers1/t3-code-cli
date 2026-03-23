@@ -46,7 +46,8 @@ Important behavior:
 
 - The CLI always expects a valid T3 state SQLite database. By default it uses `~/.t3/userdata/state.sqlite`.
 - Override the database with `--db /path/to/state.sqlite`.
-- Mutating commands need a configured websocket server, typically via `--server-url`.
+- Mutating commands need a configured websocket server.
+- By default, live mutation commands auto-discover the active T3 websocket server URL from local T3 state, so `--server-url` is usually only needed to override that target.
 - `--prefer-server` makes the CLI prefer server-backed behavior when both local DB access and server access are configured.
 - `--local-only` explicitly disables live/server mutation for commands that accept it.
 - `--live` explicitly requests server-backed mutation for commands that accept it.
@@ -56,7 +57,7 @@ Important behavior:
 These can appear on most commands when relevant:
 
 - `--db PATH`: path to an existing T3 state database
-- `--server-url URL`: websocket server endpoint for live mutations
+- `--server-url URL`: override the auto-discovered websocket server endpoint for live mutations
 - `--server-token TOKEN`: optional server auth token
 - `--prefer-server`: prefer server-backed execution when available
 
@@ -122,10 +123,17 @@ Example:
 
 ```bash
 t3-code-cli project create \
-  --server-url ws://127.0.0.1:3000 \
   --workspace-root ~/code/my-app \
   --title "My App" \
   --default-model gpt-5.4
+```
+
+Override example:
+
+```bash
+t3-code-cli project create \
+  --server-url ws://127.0.0.1:3000 \
+  --workspace-root ~/code/my-app
 ```
 
 ### `thread list`
@@ -190,7 +198,6 @@ Example:
 
 ```bash
 t3-code-cli thread create \
-  --server-url ws://127.0.0.1:3000 \
   --project-id proj_123 \
   --title "Bugfix pass" \
   --interaction-mode plan
@@ -220,7 +227,6 @@ Example:
 
 ```bash
 t3-code-cli message send \
-  --server-url ws://127.0.0.1:3000 \
   --thread-id thread_123 \
   --text "Summarize the failing tests and propose a fix" \
   --run
@@ -250,7 +256,6 @@ Example:
 
 ```bash
 t3-code-cli thread run \
-  --server-url ws://127.0.0.1:3000 \
   --thread-id thread_123 \
   --text "Implement the requested change and update tests"
 ```
