@@ -1,6 +1,6 @@
 ---
 name: t3-code-cli
-description: Use this skill when someone needs to operate the `t3-code-cli` command-line tool to inspect T3 Code state, create projects or threads, send messages, or start thread runs. Use it for command selection, flag choice, local SQLite vs websocket server behavior, JSON flag formatting, and examples of how to invoke `t3-code-cli` correctly.
+description: Use this skill when someone needs to operate the `t3-code-cli` command-line tool to inspect T3 Code state, create or delete projects/threads, send messages, or start thread runs. Use it for command selection, flag choice, local SQLite vs websocket server behavior, JSON flag formatting, and examples of how to invoke `t3-code-cli` correctly.
 ---
 
 # T3 Code CLI
@@ -16,9 +16,11 @@ The supported commands are:
 - `project list`
 - `project get`
 - `project create`
+- `project delete`
 - `thread list`
 - `thread get`
 - `thread create`
+- `thread delete`
 - `thread run`
 - `message send`
 - `skill get`
@@ -38,7 +40,9 @@ Use local SQLite reads when the goal is to inspect existing T3 state:
 Use websocket server mode for mutations:
 
 - `project create`
+- `project delete`
 - `thread create`
+- `thread delete`
 - `thread run`
 - `message send`
 
@@ -151,6 +155,24 @@ Example:
 t3-code-cli thread list --project-id proj_123
 ```
 
+### `project delete`
+
+Use to soft-delete a project through the websocket server.
+
+Required flags:
+
+- `--project-id ID`
+
+Common optional flags:
+
+- `--timeout MS`
+
+Example:
+
+```bash
+t3-code-cli project delete --project-id proj_123 --timeout 5000
+```
+
 ### `thread get`
 
 Use to fetch one thread by id.
@@ -201,6 +223,24 @@ t3-code-cli thread create \
   --project-id proj_123 \
   --title "Bugfix pass" \
   --interaction-mode plan
+```
+
+### `thread delete`
+
+Use to soft-delete a thread through the websocket server.
+
+Required flags:
+
+- `--thread-id ID`
+
+Common optional flags:
+
+- `--timeout MS`
+
+Example:
+
+```bash
+t3-code-cli thread delete --thread-id thread_123 --timeout 5000
 ```
 
 ### `message send`
