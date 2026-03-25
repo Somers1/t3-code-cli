@@ -15,9 +15,11 @@ const ROOT_HELP = [
   "  project list",
   "  project get",
   "  project create",
+  "  project delete",
   "  thread list",
   "  thread get",
   "  thread create",
+  "  thread delete",
   "  thread run",
   "  message send",
   "  skill get",
@@ -43,6 +45,12 @@ const COMMAND_HELP: Record<string, CommandHelp> = {
     description: "Create a project.",
     options: ["  --workspace-root <path>  Required."],
   },
+  "project delete": {
+    usage:
+      "Usage: t3-code-cli project delete --project-id <id> [--timeout <ms>] [--db <path>] [--server-url <url>] [--server-token <token>] [--prefer-server]",
+    description: "Delete a project.",
+    options: ["  --project-id <id>  Required."],
+  },
   "thread list": {
     usage:
       "Usage: t3-code-cli thread list [--project-id <id>] [--include-deleted] [--db <path>] [--server-url <url>] [--server-token <token>] [--prefer-server]",
@@ -59,6 +67,12 @@ const COMMAND_HELP: Record<string, CommandHelp> = {
       "Usage: t3-code-cli thread create --project-id <id> [--title <text>] [--model <model>] [--runtime-mode <mode>] [--interaction-mode <mode>] [--branch <name>] [--worktree-path <path>] [--live] [--local-only] [--timeout <ms>] [--db <path>] [--server-url <url>] [--server-token <token>] [--prefer-server]",
     description: "Create a thread in a project.",
     options: ["  --project-id <id>  Required."],
+  },
+  "thread delete": {
+    usage:
+      "Usage: t3-code-cli thread delete --thread-id <id> [--timeout <ms>] [--db <path>] [--server-url <url>] [--server-token <token>] [--prefer-server]",
+    description: "Delete a thread.",
+    options: ["  --thread-id <id>  Required."],
   },
   "thread run": {
     usage:
@@ -216,6 +230,12 @@ export async function runCli(argv: string[]): Promise<unknown> {
       timeout: readStringFlag(flags, "timeout") ? Number(readStringFlag(flags, "timeout")) : undefined,
     });
   }
+  if (resource === "project" && action === "delete") {
+    const sdk = await createSdk(flags);
+    return sdk.projects.delete(readStringFlag(flags, "project-id", true) as string, {
+      timeout: readStringFlag(flags, "timeout") ? Number(readStringFlag(flags, "timeout")) : undefined,
+    });
+  }
   if (resource === "thread" && action === "list") {
     const sdk = await createSdk(flags);
     return sdk.threads.list({
@@ -239,6 +259,12 @@ export async function runCli(argv: string[]): Promise<unknown> {
       branch: readStringFlag(flags, "branch"),
       worktree_path: readStringFlag(flags, "worktree-path"),
       live: flags.live === true ? true : flags["local-only"] === true ? false : undefined,
+      timeout: readStringFlag(flags, "timeout") ? Number(readStringFlag(flags, "timeout")) : undefined,
+    });
+  }
+  if (resource === "thread" && action === "delete") {
+    const sdk = await createSdk(flags);
+    return sdk.threads.open(readStringFlag(flags, "thread-id", true) as string).delete({
       timeout: readStringFlag(flags, "timeout") ? Number(readStringFlag(flags, "timeout")) : undefined,
     });
   }
@@ -292,7 +318,7 @@ export async function runCli(argv: string[]): Promise<unknown> {
   }
 
   throw new Error(
-    "Unknown command. Supported commands: `project list|get|create`, `thread list|get|create|run`, `message send`, `skill get|install`.",
+    "Unknown command. Supported commands: `project list|get|create|delete`, `thread list|get|create|delete|run`, `message send`, `skill get|install`.",
   );
 }
 

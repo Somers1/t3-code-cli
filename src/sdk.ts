@@ -1108,6 +1108,15 @@ export class T3Code {
     return row ? this.project_from_row(row) : undefined;
   }
 
+  async _wait_for_project_deleted(project_id: string, timeout?: number): Promise<ProjectModel | undefined> {
+    const row = await this.wait_for_row(
+      "SELECT * FROM projection_projects WHERE project_id = ? AND deleted_at IS NOT NULL",
+      [project_id],
+      timeout,
+    );
+    return row ? this.project_from_row(row) : undefined;
+  }
+
   async _wait_for_thread(thread_id: string, timeout?: number): Promise<ThreadModel | undefined> {
     const row = await this.wait_for_row("SELECT * FROM projection_threads WHERE thread_id = ?", [thread_id], timeout);
     if (!row) {
@@ -1116,6 +1125,26 @@ export class T3Code {
     const db = this.connect();
     try {
       const refreshed = db.prepare("SELECT * FROM projection_threads WHERE thread_id = ?").get(thread_id) as Row | undefined;
+      return refreshed ? this.thread_from_row(db, refreshed) : undefined;
+    } finally {
+      db.close();
+    }
+  }
+
+  async _wait_for_thread_deleted(thread_id: string, timeout?: number): Promise<ThreadModel | undefined> {
+    const row = await this.wait_for_row(
+      "SELECT * FROM projection_threads WHERE thread_id = ? AND deleted_at IS NOT NULL",
+      [thread_id],
+      timeout,
+    );
+    if (!row) {
+      return undefined;
+    }
+    const db = this.connect();
+    try {
+      const refreshed = db
+        .prepare("SELECT * FROM projection_threads WHERE thread_id = ? AND deleted_at IS NOT NULL")
+        .get(thread_id) as Row | undefined;
       return refreshed ? this.thread_from_row(db, refreshed) : undefined;
     } finally {
       db.close();
@@ -1333,9 +1362,23 @@ export class ProjectsManager {
     this.sdk.unsupported_mutation("project.update");
   }
 
-  async delete(project_id: string): Promise<void> {
-    this.sdk._require_project(project_id);
-    this.sdk.unsupported_mutation("project.delete");
+  async delete(project_id: string, options: { timeout?: number } = {}): Promise<void> {
+    const project = this.sdk._require_project(project_id);
+    if (project.deleted_at) {
+      return;
+    }
+    this.sdk.require_server_mutation("project.delete");
+    const deleted_at = utcNow();
+    await this.sdk.server.dispatch_command({
+      type: "project.delete",
+      commandId: newId(),
+      projectId: project.id,
+      deletedAt: deleted_at,
+    });
+    const deleted = await this.sdk._wait_for_project_deleted(project.id, options.timeout);
+    if (!deleted) {
+      throw new Error("Project delete dispatch succeeded but the project was not marked deleted in the database");
+    }
   }
 }
 
@@ -1360,8 +1403,8 @@ export class ProjectHandle {
     return this.sdk.projects.update(this.id, options);
   }
 
-  async delete(): Promise<void> {
-    return this.sdk.projects.delete(this.id);
+  async delete(options: { timeout?: number } = {}): Promise<void> {
+    return this.sdk.projects.delete(this.id, options);
   }
 }
 
@@ -1628,9 +1671,23 @@ export class ThreadHandle {
     this.sdk.unsupported_mutation("thread.set_interaction_mode");
   }
 
-  async delete(): Promise<void> {
-    this.sdk._require_thread(this.id);
-    this.sdk.unsupported_mutation("thread.delete");
+  async delete(options: { timeout?: number } = {}): Promise<void> {
+    const thread = this.sdk._require_thread(this.id);
+    if (thread.deleted_at) {
+      return;
+    }
+    this.sdk.require_server_mutation("thread.delete");
+    const deleted_at = utcNow();
+    await this.sdk.server.dispatch_command({
+      type: "thread.delete",
+      commandId: newId(),
+      threadId: thread.id,
+      deletedAt: deleted_at,
+    });
+    const deleted = await this.sdk._wait_for_thread_deleted(thread.id, options.timeout);
+    if (!deleted) {
+      throw new Error("Thread delete dispatch succeeded but the thread was not marked deleted in the database");
+    }
   }
 
   async run(

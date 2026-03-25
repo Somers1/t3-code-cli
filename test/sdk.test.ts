@@ -246,6 +246,22 @@ function insertMessage(db_path: string, input: { id: string; thread_id: string; 
   db.close();
 }
 
+function markProjectDeleted(db_path: string, project_id: string, deleted_at = "2026-03-22T01:00:00.000Z"): void {
+  const db = new DatabaseSync(db_path);
+  db.prepare(`
+    UPDATE projection_projects SET deleted_at = ?, updated_at = ? WHERE project_id = ?
+  `).run(deleted_at, deleted_at, project_id);
+  db.close();
+}
+
+function markThreadDeleted(db_path: string, thread_id: string, deleted_at = "2026-03-22T01:00:00.000Z"): void {
+  const db = new DatabaseSync(db_path);
+  db.prepare(`
+    UPDATE projection_threads SET deleted_at = ?, updated_at = ? WHERE thread_id = ?
+  `).run(deleted_at, deleted_at, thread_id);
+  db.close();
+}
+
 afterEach(() => {
   for (const root of tempRoots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
@@ -430,6 +446,45 @@ describe("T3Code TypeScript SDK", () => {
     expect(message.text).toBe("Execute the task");
     expect(server.commands[0]?.type).toBe("thread.create");
     expect(server.commands[1]?.type).toBe("thread.turn.start");
+    await server.close();
+  });
+
+  it("dispatches project.delete to the websocket server", async () => {
+    const { db_path, workspace } = makeDb();
+    insertProject(db_path, { id: "project-1", title: "Primary Project", workspace_root: workspace });
+    const server = new FakeWsServer({ result: { sequence: 42 } }, (command) => {
+      if (command.type === "project.delete") {
+        markProjectDeleted(db_path, String(command.projectId), String(command.deletedAt));
+      }
+    });
+    const port = await server.portPromise;
+    const sdk = new T3Code(db_path, { server_url: `ws://127.0.0.1:${port}` });
+
+    await expect(sdk.projects.delete("project-1", { timeout: 50 })).resolves.toBeUndefined();
+
+    expect(server.commands[0]?.type).toBe("project.delete");
+    expect((await sdk.projects.get("project-1"))).toBeUndefined();
+    expect((await sdk.projects.get("project-1", { include_deleted: true }))?.deleted_at).toBeDefined();
+    await server.close();
+  });
+
+  it("dispatches thread.delete to the websocket server", async () => {
+    const { db_path, workspace } = makeDb();
+    insertProject(db_path, { id: "project-1", title: "Primary Project", workspace_root: workspace });
+    insertThread(db_path, { id: "thread-1", project_id: "project-1", title: "Agent thread" });
+    const server = new FakeWsServer({ result: { sequence: 42 } }, (command) => {
+      if (command.type === "thread.delete") {
+        markThreadDeleted(db_path, String(command.threadId), String(command.deletedAt));
+      }
+    });
+    const port = await server.portPromise;
+    const sdk = new T3Code(db_path, { server_url: `ws://127.0.0.1:${port}` });
+
+    await expect(sdk.threads.open("thread-1").delete({ timeout: 50 })).resolves.toBeUndefined();
+
+    expect(server.commands[0]?.type).toBe("thread.delete");
+    expect((await sdk.threads.get("thread-1"))).toBeUndefined();
+    expect((await sdk.threads.get("thread-1", { include_deleted: true }))?.deleted_at).toBeDefined();
     await server.close();
   });
 
